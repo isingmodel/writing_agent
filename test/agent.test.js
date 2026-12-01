@@ -548,3 +548,57 @@ test('steering skips outstanding writes and sends matched tool results to the ne
   assert.match(requests[1].input.find(item => item.call_id === 'stale' && item.type === 'function_call_output').output, /Skipped/);
   assert.equal(requests[1].input.at(-1).content, '저장하지 말고 대화에만 써 주세요.');
 });
+
+test('Fast requests use priority and fall back only on a service-tier refusal', async t => {
+  const { agent, state } = await fixture(t);
+  agent.serviceTier = 'priority';
+  const notices = [];
+  agent.notice = value => notices.push(value);
+  const requests = backend(t, (body, n) => {
+    if (n === 1) return Response.json({error:{param:'service_tier',message:'Priority tier is not available'}},{status:403});
+    return Response.json({status:'completed',service_tier:'default',output:[msg('완성')],usage:{input_tokens:300}});
+  });
+  assert.equal(await agent.turn(state, '다듬어 줘', signal, () => {}), '완성');
+  assert.deepEqual(requests.map(body => body.service_tier), ['priority','default']);
+  assert.equal(state.usage.service_tier, 'default');
+  assert.ok(notices.some(line => /Standard/.test(line)));
+});
+
+test('Fast capability prefers live model catalog metadata over the OAuth snapshot', async () => {
+  const { modelMetadata } = await import('../lib/model-catalog.js');
+  const model = {id:'gpt-6.2-sol',owned_by:'codex-oauth'};
+  assert.equal(modelMetadata(model).fast,true);
+  assert.equal(modelMetadata({...model,service_tiers:[]}).fast,false);
+  assert.equal(modelMetadata({id:'other',capabilities:{service_tiers:[{id:'priority'}]}}).fast,true);
+  assert.equal(modelMetadata({id:'gpt-6.2-sol'}).fast,false);
+  assert.deepEqual(modelMetadata({...model,supported_reasoning_levels:[{effort:'medium'}]}).levels,['medium']);
+});
+
+test('SSE tier rejection during compaction retries Standard and retains tier without usage', async t => {
+  const { agent, state } = await fixture(t, { limit: 1000 });
+  state.turns.push({ prompt: '긴 원고 ' + '이야기를 이어 쓴다. '.repeat(240), items: [], patches: [], status: 'done' });
+  agent.serviceTier = 'priority';
+  const requests = backend(t, (body, i) => {
+    if (i === 1) return new Response('data: ' + JSON.stringify({type:'response.failed',
+      response:{error:{code:'unsupported_service_tier'}}}) + '\n\n', {headers:{'Content-Type':'text/event-stream'}});
+    const text = body.instructions.startsWith('Create a concise handoff') ? '원고는 턴 1' : '개정안';
+    return Response.json({status:'completed',service_tier:'default',output:[msg(text)]});
+  });
+  assert.equal(await agent.turn(state, '이어 줘', signal, () => {}), '개정안');
+  assert.equal(state.usage, null);
+  assert.deepEqual(state.lastServiceTier, {model,provider:endpoint(),tier:'default'});
+  assert.equal(state.turns.at(-1).serviceTier, 'default');
+  assert.ok(state.covered > 0);
+  assert.equal(requests[0].service_tier, 'priority');
+  assert.ok(requests.slice(1).every(body => body.service_tier === 'default'));
+});
+
+test('SSE tier refusal after visible output interrupts without replaying the request', async t => {
+  const { agent, state } = await fixture(t);
+  agent.serviceTier = 'priority';
+  const events = [{type:'response.output_text.delta',delta:'초안'}, {type:'response.failed',response:{error:{param:'service_tier',message:'Priority unavailable'}}}];
+  const requests = backend(t, () => new Response(events.map(event => 'data: ' + JSON.stringify(event) + '\n\n').join('')));
+  await assert.rejects(agent.turn(state, '초안', signal, () => {}), /Priority unavailable/);
+  assert.equal(requests.length, 1);
+  assert.equal(state.turns[0].partial, '초안');
+});

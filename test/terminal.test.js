@@ -199,3 +199,146 @@ test('quick file query and double Escape reach their shortcuts', async t => {
   tty.key(null, {name:'escape',meta:true,sequence:'\x1b\x1b'});
   await edit;
 });
+
+test('real terminal chrome shows a composer below popups and handles contextual shortcuts', async t => {
+  const old = process.env.TERM;
+  process.env.TERM = 'xterm-256color';
+  t.after(() => { if (old === undefined) delete process.env.TERM; else process.env.TERM = old; });
+  const input = new PassThrough(), output = new PassThrough();
+  input.isTTY = output.isTTY = true;
+  output.columns = 55;
+  output.rows = 20;
+  let screen = '';
+  output.on('data', value => { screen += value; });
+  const tty = new Terminal(() => false, input, output);
+  t.after(() => tty.rl.close());
+  tty.footer = () => 'Model · Low · /workspace';
+  const fired = [];
+  tty.keyHelp = () => fired.push('help');
+  tty.cycleEffort = n => fired.push(n);
+  tty.togglePlan = () => fired.push('plan');
+  tty.cancel = () => fired.push('cancel');
+  const pending = tty.line('writer › ', false, true);
+  input.write('/mo');
+  assert.match(screen, /모델과 추론 강도 선택[\s\S]*\/mo[\s\S]*Model · Low/);
+  tty.replaceDraft('');
+  tty.suggestions = null;
+  input.write('?');
+  await new Promise(resolve => setImmediate(resolve));
+  input.write('\x1b.');
+  await new Promise(resolve => setImmediate(resolve));
+  input.write('\x1b[Z');
+  input.write('한 문장\n두 문장');
+  assert.equal(tty.rl.line, '한 문장\n두 문장');
+  input.write('\r');
+  assert.equal(await pending, '한 문장\n두 문장');
+  tty.active = () => {};
+  tty.key(undefined, { name:'escape', sequence:'\x1b' });
+  assert.deepEqual(fired, ['help',1,'plan','cancel']);
+});
+
+test('approval preempts a busy keyboard picker without locking input or wiping the draft', async t => {
+  const old = process.env.TERM;
+  process.env.TERM = 'xterm-256color';
+  t.after(() => { if (old === undefined) delete process.env.TERM; else process.env.TERM = old; });
+  const input = new PassThrough(), output = new PassThrough();
+  input.isTTY = output.isTTY = true;
+  output.resume();
+  const tty = new Terminal(() => false, input, output);
+  t.after(() => tty.rl.close());
+  tty.active = () => {};
+  tty.mention = () => tty.choose('Files', [['draft.md', '']]);
+  tty.replaceDraft('follow-up ');
+  input.write('@');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(tty.choice.title, 'Files');
+  let interruptions = 0;
+  tty.cancel = () => interruptions++;
+  let approval = tty.choose('Approval', [['yes', ''], ['no', '']], 'no', { blocking: true, hotkeys: { y: 'yes' } });
+  assert.equal(await tty.choose('Late file query', [['draft.md', '']]), null);
+  input.write('y');
+  assert.equal(await approval, 'yes');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(tty.shortcut, false);
+  assert.equal(tty.rl.line, 'follow-up ');
+  approval = tty.choose('Approval', [['yes', ''], ['no', '']], 'no', { blocking: true });
+  input.write('\x03');
+  assert.equal(await approval, null);
+  assert.equal(interruptions, 1);
+  input.write('new text');
+  assert.equal(tty.rl.line, 'follow-up new text');
+});
+
+test('editor suspension buffers output and fenced text and /clear survive a redraw', async t => {
+  const oldTerm = process.env.TERM, oldColor = process.env.NO_COLOR;
+  process.env.TERM = 'xterm-256color';
+  delete process.env.NO_COLOR;
+  t.after(() => {
+    if (oldTerm === undefined) delete process.env.TERM; else process.env.TERM = oldTerm;
+    if (oldColor === undefined) delete process.env.NO_COLOR; else process.env.NO_COLOR = oldColor;
+  });
+  const input = new PassThrough(), output = new PassThrough();
+  input.isTTY = output.isTTY = true;
+  let outputText = '';
+  output.on('data', data => { outputText += data; });
+  const tty = new Terminal(() => false, input, output);
+  t.after(() => tty.rl.close());
+  tty.active = () => {};
+  tty.surface.write('before clearing');
+  let finish;
+  const editing = tty.suspend(() => new Promise(resolve => { finish = resolve; }));
+  const before = outputText;
+  tty.surface.delta('```py\r', 'answer');
+  tty.surface.delta('\n# keep this comment\r\nprint("literal")\n```\n', 'answer');
+  tty.surface.write('after code');
+  assert.equal(outputText, before);
+  finish();
+  await editing;
+  assert.match(outputText, /```py\r\n  # keep this comment\r\n/);
+  tty.surface.clear();
+  outputText = '';
+  tty.surface.resize();
+  assert.doesNotMatch(outputText, /before clearing|after code|keep this comment/);
+  tty.replaceDraft('one\ntwo', 3);
+  assert.equal(tty.surface.cursorRow, 0);
+});
+
+test('CLI refreshes the model picker and validates effort against the active catalog', async t => {
+  const home = await realpath(await mkdtemp(join(tmpdir(), 'writer-catalog-')));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const cli = fileURLToPath(new URL('../bin/writer.js', import.meta.url));
+  const fake = `let lists=0;
+    globalThis.fetch=async (url,init)=>{
+      if(url.endsWith('/models')) {
+        const data=[{id:'first',supported_reasoning_levels:['low']}];
+        if(++lists>1)data.push({id:'new',supported_reasoning_levels:['high']});
+        return Response.json({data});
+      }
+      const req=JSON.parse(init.body);
+      return Response.json({status:'completed',output:[{type:'message',role:'assistant',content:[{type:'output_text',text:req.model+'/'+req.reasoning.effort}]}]});
+    };`;
+  const env = { ...process.env, WRITER_HOME: home };
+  async function run(args, lines) {
+    const script = (lines ? 'process.stdin.isTTY=true;process.stdout.isTTY=true;' : '') + fake;
+    const child = spawn(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(script), cli, ...args],
+      { cwd: home, env });
+    let stdout = '', stderr = '', sent = false;
+    child.stdout.on('data', data => { stdout += data; });
+    child.stderr.on('data', data => {
+      stderr += data;
+      if (lines && !sent && stderr.includes('writer › ')) { sent = true; child.stdin.write(lines + '\n/quit\n'); }
+    });
+    const timer = setTimeout(() => child.kill(), 5000);
+    try { return { code: (await once(child, 'close'))[0], stdout, stderr }; }
+    finally { clearTimeout(timer); }
+  }
+  const catalog = await run([], '/model first\n/model new\n/status');
+  assert.equal(catalog.code, 0, catalog.stderr);
+  assert.match(catalog.stdout, /first · low\nnew · high/);
+  const implicit = await run(['exec', '-m', 'first', '원고']);
+  assert.equal(implicit.stdout.trim(), 'first/low');
+  const invalid = await run(['exec', '-m', 'first', '--effort', 'ultra', '원고']);
+  assert.equal(invalid.code, 1);
+  assert.match(invalid.stderr, /선택 가능: low/);
+  assert.equal(invalid.stdout, '');
+});

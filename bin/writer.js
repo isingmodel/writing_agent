@@ -26,6 +26,8 @@ const usage = `writer [chat|exec|resume|fork|sessions|models|login|proxy] [optio
 
   -C, --cwd DIR         원고 작업 폴더
   -m, --model ID        프록시에서 발견한 텍스트 모델
+  --fast                모델이 지원하면 Fast 등급 요청
+  --no-fast             이번 실행은 Standard 등급 요청
   --effort LEVEL        none|minimal|low|medium|high|xhigh|max|ultra (모델별 지원)
   --mode MODE           auto|draft|edit|critique|outline
   --compact-at TOKENS   자동 압축 기준 (기본 ${DEFAULT_COMPACT_LIMIT}, 최소 1000)
@@ -47,7 +49,7 @@ const usage = `writer [chat|exec|resume|fork|sessions|models|login|proxy] [optio
   --no-start            프록시 자동 시작 끄기
   --base-url URL        로컬 프록시 주소 (기본 http://127.0.0.1:10531/v1)
   -h, --help            도움말`;
-const permissionRows = [['ask', '수정할 때마다 확인'], ['auto-edit', '자동 허용 · 파일 수정'], ['read-only', '읽기 전용']];
+const permissionRows = [['ask', '편집을 저장하기 전에 승인 요청', '편집 전 확인'], ['auto-edit', '작업 폴더의 파일 편집을 자동 허용', '자동 편집'], ['read-only', '원고를 읽고 제안만 작성', '읽기 전용']];
 const permissions = permissionRows.map(([id]) => id);
 const modeRows = [['auto', '요청에 맞게 선택'], ['draft', '초고'], ['edit', '퇴고'], ['critique', '합평'], ['outline', '개요']];
 const effortLabels = { none: '추론 끄기', minimal: '최소', low: '낮음', medium: '중간', high: '높음', xhigh: '매우 높음', max: '최대', ultra: '최고' };
@@ -61,15 +63,19 @@ function limit(value) {
   if (!Number.isSafeInteger(n) || n < 1000) throw new Error('압축 기준은 1000 이상의 정수입니다.');
   return n;
 }
-const err = value => process.stderr.write(stripVTControlCharacters(String(value)) + '\n');
-const print = value => process.stdout.write(stripVTControlCharacters(String(value)) + '\n');
+const stderrLine = value => process.stderr.write(stripVTControlCharacters(String(value)) + '\n');
+const stdoutLine = value => process.stdout.write(stripVTControlCharacters(String(value)) + '\n');
 const sessionRows = store => store.list().map(r => r.id + '  ' + (r.title || '(새 세션)')).join('\n') || '저장된 세션이 없습니다.';
 
 async function main() {
+  let terminal, controller;
+  const err = value => terminal?.surface ? terminal.surface.write(value, 'dim') : stderrLine(value);
+  const print = value => terminal?.surface ? terminal.surface.write(value) : stdoutLine(value);
   const { values: opts, positionals } = parseArgs({ allowPositionals: true, options: {
     fullscreen: { type:'boolean' }, 'no-alt-screen': { type:'boolean' },
     version: { type: 'boolean', short: 'V' }, jsonl: { type: 'boolean' }, cd: { type: 'string' },
     help: { type: 'boolean', short: 'h' }, cwd: { type: 'string', short: 'C' }, model: { type: 'string', short: 'm' },
+    fast: { type: 'boolean' }, 'no-fast': { type: 'boolean' },
     effort: { type: 'string' }, mode: { type: 'string' }, permission: { type: 'string' }, resume: { type: 'string' },
     'base-url': { type: 'string' }, 'compact-at': { type: 'string' }, 'no-auto-compact': { type: 'boolean' },
     'auto-edit': { type: 'boolean' }, 'no-start': { type: 'boolean' }, search: { type: 'boolean' }, 'mcp-config': { type: 'string' },
@@ -97,7 +103,7 @@ async function main() {
   }
   const url = endpoint(opts['base-url'] ?? process.env.WRITER_BASE_URL ?? DEFAULT_URL);
   const discover = signal => models(url, !opts['no-start'], signal);
-  if (cmd === 'models') return print((await discover()).join('\n'));
+  if (cmd === 'models') return print([...((await discover()).keys())].join('\n'));
   const interactive = cmd !== 'exec';
   if (opts.jsonl && interactive) throw new Error('--jsonl은 writer exec에서 사용할 수 있습니다.');
   if (opts.commands && !interactive) throw new Error('--commands는 실행 승인용 대화형 터미널이 필요합니다.');
@@ -119,7 +125,10 @@ async function main() {
   if (!interactive && !first.trim()) throw new Error('빈 요청입니다.');
   const settings = {};
   let requestedModel = opts.model;
-  if (opts.effort) settings.effort = one(opts.effort, efforts);
+  if (opts.fast && opts['no-fast']) throw new Error('--fast와 --no-fast 중 하나만 사용하세요.');
+  let requestedFast = Boolean(opts.fast);
+  if (opts['no-fast']) settings.fast = false;
+  let requestedEffort = opts.effort && one(opts.effort, efforts);
   if (opts.mode) settings.mode = one(opts.mode, Object.keys(modes));
   if (opts['compact-at']) settings.limit = limit(opts['compact-at']);
   if (opts['no-auto-compact']) settings.auto = false;
@@ -130,7 +139,6 @@ async function main() {
   const workspaceScope = 'workspace:' + root;
   const store = new Store(root);
   const extensions = new Extensions();
-  let terminal, controller;
   function interrupt(closed) {
     if (!controller) return false;
     controller.abort(new Error('사용자가 중단했습니다.'));
@@ -150,12 +158,13 @@ async function main() {
     const permission = permissionFlag ?? store.preference(workspaceScope, 'permission') ?? 'ask';
     if (interactive) {
       const fullscreen = opts.fullscreen || (!opts['no-alt-screen'] && store.preference('terminal', 'layout') === 'fullscreen');
-      terminal = new Terminal(interrupt, process.stdin, process.stderr, { fullscreen });
+      terminal = new Terminal(interrupt, process.stdin, process.stderr, { fullscreen, rich: !opts.json });
     }
     const presetScope = 'presets:' + root;
     const picker = (title, current) => terminal.choose(title, [...store.list().filter(row => row.id !== current),
       ...store.list(true).filter(row => row.id !== current).map(row => ({ ...row, title: '[보관] ' + (row.title || '(제목 없음)') }))]
-      .map(row => [row.id, row.title || '(제목 없음)']), null, { search: true, preview: key => {
+      .map(row => [row.id, row.id.slice(0, 8) + ' · ' + new Date(row.updated).toLocaleString('ko-KR'), row.title || '(제목 없음)']),
+      null, { search: true, preview: key => {
         const saved = store.snapshot(key);
         const last = saved.turns.at(-1);
         return last ? last.prompt.slice(0, 800) + '\n\n' + turnOutput(last).slice(0, 1200) : '빈 세션';
@@ -168,40 +177,97 @@ async function main() {
       return store.create({ ...state, id: randomUUID(), archived: false, sideOf: undefined });
     }
     let state = selectedId ? cmd === 'fork' ? fork(store.snapshot(selectedId))
-      : store.open(selectedId, { temporarySettings: !interactive && Boolean(opts.model || Object.keys(settings).length) })
+      : store.open(selectedId, { temporarySettings: !interactive && Boolean(opts.model || requestedEffort || requestedFast || Object.keys(settings).length) })
       : store.create(fresh(preferences));
     if (interactive && state.archived) state.archived = false;
-    // Hold model-specific overrides until discovery confirms the model is available.
-    if (requestedModel) delete settings.effort;
-    if (settings.effort && state.settings.model) settings.model = state.settings.model;
     if (interactive && Object.keys(settings).length) store.remember(state, url, settings);
     else { Object.assign(state.settings, settings); store.save(state); }
     if (permissionFlag && interactive) store.setPreferences(workspaceScope, { permission: permissionFlag });
-    let available;
-    const selectModel = async signal => {
-      if (!available) { err('사용 가능한 모델 확인 중…'); available = await discover(signal); }
-      const selected = requestedModel || state.settings.model || available[0];
-      if (!available.includes(selected)) throw new Error(`모델 ${selected}을 사용할 수 없습니다. /model 또는 -m 으로 선택하세요: ${available.join(', ')}`);
-      if (requestedModel || !state.settings.model) {
-        let effort = state.settings.effort;
-        if (requestedModel) {
-          const previous = selected === state.settings.model ? effort : savedEffort(selected);
-          effort = opts.effort ?? previous ?? effort;
-        }
-        if (interactive) store.remember(state, url, { model: selected, effort });
-        else { Object.assign(state.settings, { model: selected, effort }); store.save(state); }
-      }
-      requestedModel = undefined;
+    let available, loading;
+    let displayStatus = store.preference('terminal', 'statusline') ?? true;
+    let observedTier, runningPlan;
+    const status = () => {
+      const settings = state.settings;
+      const model = available?.get(displayedModel());
+      const requestedTier = settings.fast && model?.fast !== false ? 'priority' : 'default';
+      const next = agent.context(state);
+      const last = state.lastServiceTier;
+      const tier = effectiveTier() ?? (last?.provider === url && last.model === settings.model ? last.tier : undefined);
+      if (!terminal.surface) return print(JSON.stringify({ session: state.id, ...settings, file: state.attachedFile,
+        turns: state.turns.length, next_context: next, service_tier: { requested: requestedTier, effective: tier, fast_supported: model?.fast },
+        plan: Boolean(state.planMode), goal: state.goal, last_usage: state.usage, permission: agent.permission, search: agent.search }, null, 2));
+      const policy = permissionRows.find(([id]) => id === agent.permission)?.[2];
+      const tokenCount = next.count.toLocaleString();
+      const labels = [
+        '모델              ' + (model?.name || settings.model || '자동') + ' · ' + settings.effort,
+        '작업 폴더         ' + root,
+        '권한              ' + policy + (state.planMode ? ' · 계획 모드' : ''),
+        '서비스 등급       ' + (requestedTier === 'priority' ? 'Fast 요청' : model?.fast === false ? 'Standard · Fast 미지원' : 'Standard 요청') + (tier ? ' · 적용 ' + tier : ''),
+        '문맥              약 ' + tokenCount + ' 입력 토큰 · ' + (settings.auto ? settings.limit.toLocaleString() + '에서 자동 압축' : '자동 압축 끔'),
+        '세션              ' + state.id,
+        ...(state.attachedFile ? ['선택한 파일       ' + state.attachedFile] : []),
+      ];
+      terminal.surface.write('세션 상태', 'bold');
+      print(labels.join('\n'));
     };
+    const effectiveTier = () => observedTier?.session === state.id && observedTier.model === displayedModel() ? observedTier.tier : undefined;
+    const refreshCatalog = (signal, force = false) => {
+      if (available && !force) return Promise.resolve(available);
+      loading ??= discover(signal).then(catalog => { available = catalog; return catalog; }).finally(() => { loading = null; });
+      return loading;
+    };
+    function displayedModel() {
+      return requestedModel || state.settings.model || available?.keys().next().value;
+    }
+    const selectModel = async signal => {
+      if (!available && !terminal?.surface) err('사용 가능한 모델 확인 중…');
+      const catalog = await refreshCatalog(signal);
+      const selected = displayedModel();
+      if (!catalog.has(selected)) throw new Error(`모델 ${selected}을 사용할 수 없습니다. /model 또는 -m 으로 선택하세요: ${[...catalog.keys()].join(', ')}`);
+      const model = catalog.get(selected);
+      if (requestedFast && !model.fast) throw new Error(model.name + '에서 Fast를 사용할 수 없습니다.');
+      const preferred = selected === state.settings.model ? state.settings.effort
+        : savedEffort(selected) ?? state.settings.effort;
+      const effort = requestedEffort ? one(requestedEffort, model.levels)
+        : model.levels.includes(preferred) ? preferred : model.defaultEffort;
+      if (selected !== state.settings.model || effort !== state.settings.effort || requestedFast) {
+        const changes = { model: selected, effort, ...(requestedFast ? { fast: true } : {}) };
+        if (interactive) store.remember(state, url, changes);
+        else { Object.assign(state.settings, changes); store.save(state); }
+      }
+      requestedModel = requestedEffort = undefined;
+      requestedFast = false;
+      return model;
+    };
+    function setServiceTier(model) {
+      agent.serviceTier = model.fast ? state.settings.fast ? 'priority' : 'default' : undefined;
+      if (state.settings.fast && !model.fast) err(model.name + '에서 Fast를 사용할 수 없어 Standard로 진행합니다.');
+    }
     const confirm = async description => {
+      terminal?.surface?.working('');
       if (!terminal) return false;
       err(description);
+      if (terminal.surface) {
+        // The approval choice consumes only explicit keys, so an unfinished
+        // follow-up stays in the editor rather than becoming an approval.
+        return await terminal.choose('이 작업을 허용할까요?', [['yes', '이번 작업을 진행', '허용'], ['no', '변경 없이 돌아가기', '취소']],
+          'no', { blocking: true, numbered: true, hotkeys: { y: 'yes', n: 'no' } }) === 'yes';
+      }
       return (await terminal.line('허용할까요? [y/N] ', true))?.trim().toLowerCase() === 'y';
     };
     const emit = event => { if (opts.jsonl) print(JSON.stringify(event)); };
     let commentaryOpen = false;
     const endCommentary = () => { if (commentaryOpen) process.stderr.write('\n'); commentaryOpen = false; };
-    const notice = text => { endCommentary(); err(text); emit({ type: 'progress', text }); };
+    const notice = text => {
+      endCommentary();
+      const ui = terminal?.surface;
+      if (!ui) err(text);
+      else if (text.startsWith('모델 응답 대기')) ui.working('작성 중');
+      else if (text.startsWith('문맥 압축 중')) ui.working(text.split(' · ').slice(0, 2).join(' · '));
+      else if (text.endsWith(' · 시작')) ui.working(text.slice(0, -5));
+      else ui.write(text.replace(/ · [0-9]+ms$/, ''), text.includes('실패') ? 'warning' : 'dim');
+      emit({ type: 'progress', text });
+    };
     const agent = new Agent({ url, store, countInput: inputCounter(url), streaming: interactive && !opts.json && !opts.jsonl, workspace: new Workspace(root), guidance,
       extensions, commands: Boolean(opts.commands), search: Boolean(opts.search), permission, allowMcp: Boolean(opts['allow-mcp']), confirm, notice });
     const steering = [];
@@ -224,6 +290,24 @@ async function main() {
       }
     };
     if (terminal) {
+      terminal.commandAllowed = id => id !== '/fast' || Boolean(available?.get(displayedModel())?.fast);
+      terminal.cancel = () => interrupt(false);
+      terminal.footer = () => displayStatus ? [available?.get(displayedModel())?.name ?? displayedModel() ?? '자동 모델',
+        state.settings.effort, state.settings.fast && available?.get(displayedModel())?.fast
+          ? effectiveTier() === 'priority' ? 'Fast' : effectiveTier() ? 'Standard 적용' : 'Fast 요청' : '',
+        terminal.active && runningPlan !== Boolean(state.planMode)
+          ? state.planMode ? '다음 요청부터 계획' : '다음 요청부터 편집' : state.planMode ? '계획 모드' : '', agent.permission === 'auto-edit' ? '자동 편집' : agent.permission === 'read-only' ? '읽기 전용' : '',
+        state.name || (root.length > 34 ? '…' + root.slice(-33) : root)].filter(Boolean).join('  ·  ') : '';
+      terminal.keyHelp = () => terminal.view('키보드 안내', '  /  명령 선택\n  @  파일 검색\n  ↑↓  최근 요청\n  Ctrl+R  입력 기록 검색\n  Ctrl+G  편집기   ·   Ctrl+O  답변 복사\n  Shift+Tab  계획 모드 전환\n  Alt+, / Alt+.  추론 강도\n  Ctrl+J / Alt+Enter  줄바꿈\n  생성 중 Enter  지시 추가   ·   Tab  다음 요청 예약\n  Esc  생성 중단   ·   Esc Esc  이전 요청 편집');
+      terminal.cycleEffort = async move => {
+        const catalog = await refreshCatalog();
+        const model = catalog.get(displayedModel());
+        if (!model) return;
+        const index = model.levels.indexOf(state.settings.effort);
+        const effort = model.levels[Math.max(0, Math.min(model.levels.length - 1, index + move))];
+        store.remember(state, url, { model: model.id, effort });
+      };
+      terminal.togglePlan = () => { state.planMode = !state.planMode; store.save(state); terminal.draw(); };
       terminal.mention = mention;
       terminal.editPrevious = async () => {
         const previous = state.turns.at(-1);
@@ -247,6 +331,7 @@ async function main() {
     }
     const turn = async (prompt, { fromComposer = false, open = false, plan = state.planMode, readOnly = false } = {}) => {
       const turnIndex = state.turns.length;
+      let started;
       const permissionBefore = agent.permission;
       controller = new AbortController();
       try {
@@ -257,34 +342,48 @@ async function main() {
           state.attachedFile = selection.path;
           store.save(state);
           if (!selection.request) {
-            if (opts.json || opts.jsonl) print(JSON.stringify({ ...(opts.jsonl ? {type:'file.selected'} : {}), session: state.id, file: selection.path }));
+            if (opts.json || opts.jsonl) stdoutLine(JSON.stringify({ ...(opts.jsonl ? {type:'file.selected'} : {}), session: state.id, file: selection.path }));
             else print('선택한 파일 · ' + selection.path + '\n이 파일에 대한 요청을 입력하세요.');
             return;
           }
           prompt = selection.request;
         }
+        const displayedPrompt = prompt;
+        runningPlan = Boolean(plan);
         if (state.attachedFile && !prompt.endsWith('\n\n[선택한 파일] ' + JSON.stringify(state.attachedFile))) prompt += '\n\n[선택한 파일] ' + JSON.stringify(state.attachedFile);
         if (plan || readOnly) agent.permission = 'read-only';
         if (plan) {
           prompt += '\n\n[Plan mode] Inspect as needed and propose a concrete plan. Do not modify files or execute external tools.';
         }
+        const ui = terminal?.surface;
+        if (ui) ui.write('▸ ' + displayedPrompt, 'bold');
         if (terminal) terminal.active = text => { steering.push(text); err('현재 작업에 지시 추가'); };
-        await selectModel(controller.signal);
+        ui?.working('모델 연결 중');
+        const model = await selectModel(controller.signal);
+        observedTier = undefined;
+        setServiceTier(model);
+        started = Date.now();
         emit({ type: 'turn.started', session: state.id });
         const output = await agent.turn(state, prompt, controller.signal, (delta, phase) => {
+          if (ui && !opts.json) {
+            ui.working(phase === 'commentary' ? '확인 중' : '');
+            ui.delta(delta, phase === 'commentary' ? 'commentary' : 'answer');
+          }
           if (phase === 'commentary') {
-            process.stderr.write(stripVTControlCharacters(delta));
-            commentaryOpen = true;
+            if (!ui) process.stderr.write(stripVTControlCharacters(delta));
+            commentaryOpen = !ui;
             emit({ type: 'commentary.delta', text: delta });
           } else {
             endCommentary();
-            if (interactive && !opts.json && !opts.jsonl) process.stdout.write(stripVTControlCharacters(delta));
+            if (interactive && !opts.json && !opts.jsonl && !ui) process.stdout.write(stripVTControlCharacters(delta));
           }
         }, () => steering.splice(0));
+        observedTier = { session: state.id, model: model.id, tier: state.turns[turnIndex]?.serviceTier };
+        if (ui) { ui.flush(); ui.working(''); }
         if (opts['output-last-message']) await writeFile(resolve(root, opts['output-last-message']), output + '\n');
         if (opts.jsonl) emit({ type: 'turn.completed', session: state.id, model: state.settings.model, text: output, usage: state.usage });
-        else if (opts.json) print(JSON.stringify({ session: state.id, model: state.settings.model, text: output, usage: state.usage }));
-        else if (interactive) process.stdout.write('\n');
+        else if (opts.json) stdoutLine(JSON.stringify({ session: state.id, model: state.settings.model, text: output, usage: state.usage }));
+        else if (interactive) { if (!ui) process.stdout.write('\n'); }
         else print(output);
       } catch (error) {
         emit({ type: 'turn.failed', session: state.id, message: error.message });
@@ -294,11 +393,19 @@ async function main() {
         controller = null;
         agent.permission = permissionBefore;
         if (terminal) terminal.active = null;
+        if (terminal?.surface) { terminal.surface.flush(); terminal.surface.working(''); terminal.surface.erase(); }
+        agent.serviceTier = undefined;
         if (steering.length) terminal?.queue.unshift(...steering.splice(0));
         const finished = state.turns[turnIndex];
         if (finished) {
           const summary = taskSummary(finished);
-          err(summary);
+          if (terminal?.surface && started) {
+            const [headline, ...actions] = summary.split('\n');
+            const detail = actions.length ? '\n' + actions.join('\n') : headline.replace(/^작업 (?:완료|중단)/, '');
+            terminal.surface.write('─ ' + (finished.status !== 'done' ? '중단' : headline.startsWith('작업 종료') ? '종료 · 실패한 항목 있음' : '완료') + ' · ' +
+              Math.max(1, Math.round((Date.now() - started) / 1000)) + '초' + detail, 'dim');
+          }
+          else err(summary);
           emit({ type: 'turn.summary', status: finished.status, text: summary });
         }
       }
@@ -327,8 +434,20 @@ async function main() {
       }
     }
     if (!interactive) return await turn(first);
-    err('Writing Agent · ' + root + '\n' + (requestedModel || state.settings.model || '자동 모델') + ' · ' + state.settings.effort + ' · ' + permission + ' · / 명령 선택');
-    if (requestedModel && !first) {
+    if (terminal.surface) {
+      const version = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8')).version;
+      terminal.surface.write('Writer  /  v' + version, 'accent');
+      terminal.surface.write(root, 'dim');
+      terminal.surface.write('');
+      terminal.surface.write('집필 요청을 입력하거나 아래 명령을 사용하세요.', 'dim');
+      terminal.surface.write('');
+      terminal.surface.write('/open         원고 선택\n/model        모델과 추론 강도 선택\n/permissions  편집 승인 설정\n/review       원고 검토\n/status       현재 세션 확인', 'dim');
+      terminal.surface.write('');
+      if (!requestedModel) {
+        void models(url, false, AbortSignal.timeout(3000)).then(catalog => { available ??= catalog; terminal.draw(); }).catch(() => {});
+      }
+    } else err('Writing Agent · ' + root + '\n' + (requestedModel || state.settings.model || '자동 모델') + ' · ' + state.settings.effort + ' · ' + permission + ' · / 명령 선택');
+    if ((requestedModel || requestedEffort || requestedFast) && !first) {
       controller = new AbortController();
       try { await selectModel(controller.signal); } catch (error) { err(error.message); }
       finally { controller = null; }
@@ -340,13 +459,7 @@ async function main() {
     if (first) {
       try { await turn(first); } catch (error) { err(error.message); }
     }
-    let displayStatus = store.preference('terminal', 'statusline') ?? true;
     while (!terminal.closed) {
-      if (displayStatus && process.stderr.isTTY && !terminal.queue.length && !terminal.followups.length) {
-        const count = agent.context(state).count.toLocaleString();
-        err([state.settings.model || '자동 모델', state.settings.effort, state.planMode ? '계획' : agent.permission,
-          count + ' 입력 토큰', state.name].filter(Boolean).join('  ·  '));
-      }
       const line = await terminal.line('writer › ', false, true);
       if (line === null) break;
       if (!line.trim()) continue;
@@ -467,42 +580,75 @@ async function main() {
             print(path); break;
           }
           case '/open': await turn(line.trimStart().slice(spelling.length).trimStart(), { open: true }); break;
-          case '/model': {
-            controller = new AbortController();
-            err('모델 목록 조회 중…');
-            try { available = await discover(controller.signal); } finally { controller = null; }
-            const current = requestedModel || s.model || available[0];
-            const model = arg ? one(arg, available) : await terminal.choose('모델 선택',
-              available.map(id => [id, '']), current);
-            if (!model) break;
-            const previousEffort = model === current ? s.effort : savedEffort(model) ?? s.effort;
-            const effort = arg ? previousEffort : await terminal.choose(model + ' · 추론 강도 선택', effortRows, previousEffort);
-            if (!effort) break;
-            store.remember(state, url, { model, effort });
-            requestedModel = undefined;
-            print(model + ' · ' + effort); break;
-          }
+          case '/fast':
+          case '/model':
           case '/effort': {
-            const effort = arg ? one(arg, efforts) : await terminal.choose('추론 강도 선택', effortRows, s.effort);
-            if (!effort) break;
-            if (requestedModel) {
-              controller = new AbortController();
-              try { await selectModel(controller.signal); } finally { controller = null; }
+            controller = new AbortController();
+            let catalog;
+            try { catalog = await refreshCatalog(controller.signal, command === '/model'); } finally { controller = null; }
+            const current = displayedModel();
+            if (command === '/fast') {
+              const preference = arg ? one(arg, ['on', 'off', 'status']) : s.fast ? 'off' : 'on';
+              if (preference === 'on' && !catalog.get(current)?.fast) throw new Error('현재 모델에서 Fast를 사용할 수 없습니다.');
+              if (preference !== 'status') {
+                store.remember(state, url, { fast: preference === 'on' });
+                requestedFast = false;
+                observedTier = undefined;
+              }
+              const supported = catalog.get(current)?.fast;
+              print('Fast · ' + (!supported ? '현재 모델 미지원' : state.settings.fast ? 'on' : 'off') + (state.settings.fast && effectiveTier() && effectiveTier() !== 'priority' ? ' · Standard 적용' : ''));
+              break;
             }
-            store.remember(state, url, s.model ? { model: s.model, effort } : { effort });
-            print('추론 강도 · ' + effort); break;
+            const modelRows = [...catalog.values()].map(item => [item.id, item.description, item.name]);
+            const modelPicker = () => terminal.choose('모델과 추론 강도 선택', modelRows, current, { numbered: true });
+            let model = command === '/model' && arg ? one(arg, [...catalog.keys()]) : command === '/model' ? await modelPicker() : current;
+            while (model && catalog.has(model)) {
+              const metadata = catalog.get(model);
+              const previousEffort = model === current ? s.effort : savedEffort(model) ?? metadata.defaultEffort;
+              const level = metadata.levels.includes(previousEffort) ? previousEffort : metadata.defaultEffort;
+              let effort = level;
+              if (arg && command === '/effort') effort = one(arg, metadata.levels);
+              if (!arg) {
+                const title = metadata.name + ' · 추론 강도 선택';
+                const rows = effortRows.filter(([id]) => metadata.levels.includes(id))
+                  .map(([id, hint]) => [id, hint, id === metadata.defaultEffort ? id + ' (기본)' : id]);
+                const advanced = rows.filter(([id]) => id === 'max' || id === 'ultra');
+                const normal = rows.filter(row => !advanced.includes(row));
+                if (advanced.length && !advanced.some(([id]) => id === level)) {
+                  do {
+                    effort = await terminal.choose(title, [...normal, ['more', '최대 추론 옵션', '추가 추론 강도…']], level, { numbered: true, sessionChoice: true });
+                    if (effort !== 'more') break;
+                    effort = await terminal.choose(title, advanced, null, { numbered: true, sessionChoice: true });
+                  } while (!effort && !terminal.closed);
+                } else effort = await terminal.choose(title, rows, level, { numbered: true, sessionChoice: true });
+              }
+              if (!effort) {
+                if (!arg && command === '/model' && !terminal.closed) { model = await modelPicker(); continue; }
+                break;
+              }
+              if (effort.startsWith('session:')) {
+                Object.assign(state.settings, { model, effort: effort.slice('session:'.length) });
+                store.save(state);
+              } else store.remember(state, url, { model, effort });
+              requestedModel = requestedEffort = undefined;
+              observedTier = undefined;
+              if (!terminal.surface) print(model + ' · ' + state.settings.effort);
+              break;
+            }
+            break;
           }
           case '/mode': {
             const mode = arg ? one(arg, Object.keys(modes)) : await terminal.choose('글쓰기 방식 선택', modeRows, s.mode);
             if (mode) { store.remember(state, url, { mode }); print('글쓰기 방식 · ' + mode); }
             break;
           }
-          case '/status': print(JSON.stringify({ session: state.id, ...s, file: state.attachedFile, turns: state.turns.length,
-            next_context: agent.context(state), plan: Boolean(state.planMode), goal: state.goal, last_usage: state.usage, permission: agent.permission, search: agent.search }, null, 2)); break;
+          case '/status': status(); break;
           case '/compact':
             controller = new AbortController();
-            try { await selectModel(controller.signal); if (!await agent.compact(state, controller.signal)) print('현재 문맥을 유지합니다.'); }
-            finally { controller = null; } break;
+            try {
+              setServiceTier(await selectModel(controller.signal));
+              if (!await agent.compact(state, controller.signal)) print('현재 문맥을 유지합니다.');
+            } finally { controller = null; agent.serviceTier = undefined; } break;
           case '/auto':
             if (arg === 'on' || arg === 'off') store.remember(state, url, { auto: arg === 'on' });
             else if (arg) store.remember(state, url, { limit: arg === 'default' ? DEFAULT_COMPACT_LIMIT : limit(arg), auto: true });
@@ -543,7 +689,8 @@ async function main() {
           case '/new': {
             state = store.create({ ...fresh(store.defaultsFor(url)), name: command === '/new' ? arg || undefined : undefined });
             requestedModel = undefined; agent.workspace = new Workspace(root);
-            if (command === '/clear' && process.stderr.isTTY) process.stderr.write('\x1b[2J\x1b[H');
+            if (command === '/clear' && terminal.surface) terminal.surface.clear();
+            else if (command === '/clear' && process.stderr.isTTY) process.stderr.write('\x1b[2J\x1b[H');
             print(state.name || state.id); break;
           }
           case '/fork': state = fork(state); agent.workspace = new Workspace(root); print(state.id); break;
@@ -592,4 +739,4 @@ async function main() {
     await extensions.close();
   }
 }
-main().catch(e => { err(e.message); process.exitCode ||= 1; });
+main().catch(e => { stderrLine(e.message); process.exitCode ||= 1; });
