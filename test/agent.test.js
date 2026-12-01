@@ -179,3 +179,178 @@ test('project style guidance uses local files and skips symlinks', async t => {
   assert.match(guidance, /이 책은 해요체를 써요/);
   assert.doesNotMatch(guidance, /OUTSIDE_PROSE/);
 });
+
+test('interrupted stream keeps visible prose for resume and exact turn recovery', async t => {
+  const { state, agent, store } = await fixture(t);
+  const event = JSON.stringify({ type: 'response.output_text.delta', delta: '비가 그치면' });
+  backend(t, () => new Response('data: ' + event + '\n\n'));
+  const seen = [];
+  await assert.rejects(agent.turn(state, '첫 문장', signal, text => seen.push(text)), /완료된 응답/);
+  const restored = store.snapshot(state.id);
+  assert.equal(restored.turns[0].status, 'interrupted');
+  assert.equal(transcript(restored.turns[0]), seen.join(''));
+  const original = await agent.workspace.run('read_turn', { turn: 1 }, { state: restored });
+  assert.equal(original.text, '첫 문장\n\n비가 그치면');
+  assert.equal(restored.turns[0].items.length, 0);
+});
+
+test('large parallel tool results can be compacted on provider overflow', async t => {
+  const { state, agent, root } = await fixture(t, { limit: 100000 });
+  const text = '물결'.repeat(900);
+  await writeFile(join(root, 'draft'), text);
+  const prompt = '두 부분을 읽고 합평해 줘.';
+  let overflow = 0;
+  const requests = backend(t, (body, n) => {
+    if (n === 1) return [call('read_file', { path: 'draft', length: 900 }, 'first'),
+      call('read_file', { path: 'draft', offset: 900 }, 'second')];
+    if (body.instructions.startsWith('Create a concise handoff')) {
+      assert.match(body.input[0].content, /first/);
+      assert.match(body.input[0].content, /second/);
+      return [msg('1번 턴의 두 문단은 물결을 묘사한다.')];
+    }
+    if (body.input.some(i => i.type === 'function_call_output')) {
+      overflow++;
+      return Response.json({ error: { code: 'context_length_exceeded' } }, { status: 400 });
+    }
+    assert.ok(body.input.some(i => i.role === 'user' && i.content === prompt));
+    assert.ok(body.input.every(i => i.type !== 'function_call'));
+    return [msg('리듬이 두 문단을 잇는다.')];
+  });
+  assert.equal(await agent.turn(state, prompt, signal, () => {}), '리듬이 두 문단을 잇는다.');
+  assert.equal(overflow, 1);
+  assert.equal(requests.length, 4);
+});
+
+test('archived prose retains the exact content-part boundaries of displayed prose', () => {
+  const item = msg('서');
+  item.content.push({ type: 'output_text', text: '울' });
+  assert.equal(transcript({ items: [item, msg('다음 문장')] }), '서울\n다음 문장');
+});
+
+test('two sessions cannot silently publish conflicting edits to the same manuscript', async t => {
+  const { state, root } = await fixture(t);
+  const path = 'scene.txt';
+  await writeFile(join(root, path), '첫 문장');
+  state.turns.push({ patches: [] });
+  const writers = [new Workspace(root), new Workspace(root)];
+  let ready = 0;
+  let release;
+  const bothReady = new Promise(r => { release = r; });
+  const context = { state, signal, permission: 'ask', confirm: async () => {
+    if (++ready === 2) release();
+    await bothReady;
+    return true;
+  } };
+  await Promise.all(writers.map(w => w.run('read_file', { path }, context)));
+  const edits = await Promise.allSettled(writers.map((w, i) => w.run('edit_file', {
+    path, before: '첫 문장', after: '개정 ' + i,
+  }, context)));
+  const winner = edits.findIndex(r => r.status === 'fulfilled');
+  assert.notEqual(winner, -1, edits.map(r => r.reason?.message).join(' / '));
+  assert.equal(edits[1 - winner].status, 'rejected');
+  assert.equal(await readFile(join(root, path), 'utf8'), '개정 ' + winner);
+  assert.equal(state.turns[0].patches.length, 1);
+});
+
+test('reserved metadata path handling is independent of filesystem case sensitivity', async t => {
+  const { state, agent } = await fixture(t);
+  await assert.rejects(agent.workspace.run('read_file', { path: '.GiT/config' }, { state, signal }), /\.git/);
+});
+
+test('session can be recovered despite a stale PID that belongs to another live process', async t => {
+  const { root, folder, store, state } = await fixture(t);
+  store.release();
+  store.db.prepare('UPDATE sessions SET owner=? WHERE id=?').run(process.pid, state.id);
+  const reopened = new Store(root, join(folder, 'data'));
+  try { assert.equal(reopened.open(state.id).id, state.id); } finally { reopened.close(); }
+});
+
+test('MCP identifiers survive server reordering and stay distinct for identical tool names', async t => {
+  const { root, folder } = await fixture(t);
+  const config = join(folder, 'mcp.json');
+  const script = new URL('../fixtures/mcp-server.mjs', import.meta.url).pathname;
+  const entry = { command: process.execPath, args: [script] };
+  async function discover(names) {
+    await writeFile(config, JSON.stringify({ mcpServers: Object.fromEntries(names.map(n => [n, entry])) }));
+    const ext = new Extensions();
+    try {
+      await ext.connect(config, root);
+      return Object.fromEntries([...ext.tools].map(([id, item]) => [item.server, id]));
+    } finally { await ext.close(); }
+  }
+  const first = await discover(['자료', '교정']);
+  assert.deepEqual(await discover(['교정', '자료']), first);
+  assert.notEqual(first['자료'], first['교정']);
+});
+
+test('offline CLI can resume a retired model, recover from an initial request error, and show its manuscript', async t => {
+  const { state, store, root, folder } = await fixture(t);
+  state.turns.push({ prompt: '첫 원고', items: [msg('기록해 둔 문장')], status: 'done', patches: [] });
+  store.save(state);
+  store.release();
+
+  const { spawn } = await import('node:child_process');
+  const { once } = await import('node:events');
+  // Exercise the real command entry point with terminal streams and an unavailable proxy.
+  const setup = `process.stdin.isTTY=true; process.stdout.isTTY=true;
+    globalThis.fetch=async()=>{process.stderr.write('MODEL_REQUEST\\n');throw new Error('offline')}`;
+  const cli = new URL('../bin/writer.js', import.meta.url).pathname;
+  async function run(initialPrompt) {
+    const child = spawn(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(setup),
+      cli, 'resume', 'last', '-C', root, '--no-start', ...(initialPrompt ? [initialPrompt] : [])],
+      { env: { ...process.env, WRITER_HOME: join(folder, 'data') }, stdio: 'pipe' });
+    const timer = setTimeout(() => child.kill(), 8000);
+    let out = '', logs = '', sent = false;
+    child.stdout.on('data', part => { out += part; });
+    child.stderr.on('data', part => {
+      logs += part;
+      if (!sent && logs.includes('writer ›')) { sent = true; child.stdin.write('/show 1\n/quit\n'); }
+    });
+    try {
+      const [code] = await once(child, 'close');
+      assert.equal(code, 0, logs);
+      assert.match(out, /기록해 둔 문장/);
+      return logs;
+    } finally { clearTimeout(timer); }
+  }
+  assert.doesNotMatch(await run(), /MODEL_REQUEST/);
+  assert.match(await run('새 문장을 써 줘'), /모델 목록 연결 실패/);
+});
+
+test('smaller model context windows can summarize a long manuscript in smaller chunks', async t => {
+  const { state, agent } = await fixture(t);
+  const text = 'a'.repeat(3000) + '원고 끝';
+  state.turns.push({ prompt: '원고', items: [msg(text)], patches: [], status: 'done' });
+  let overflows = 0;
+  const read = [];
+  backend(t, body => {
+    const source = body.input[0].content.split('Additional material:\n')[1];
+    if (source.length > 1200) {
+      overflows++;
+      return new Response('context_length_exceeded', { status: 400 });
+    }
+    read.push(source);
+    return [msg('짧은 요약')];
+  });
+  assert.ok(await agent.compact(state, signal));
+  assert.ok(overflows > 0);
+  assert.ok(read.join('').includes(text));
+});
+
+test('publication rejects a replaced parent directory and leaves the original document in place', async t => {
+  const { root, state, agent } = await fixture(t);
+  const { rename } = await import('node:fs/promises');
+  const parent = join(root, 'drafts');
+  await mkdir(parent);
+  await writeFile(join(parent, 'a'), '원본');
+  const ctx = { state, signal, permission: 'ask', confirm: async () => {
+    await rename(parent, join(root, 'archived'));
+    await mkdir(parent);
+    await writeFile(join(parent, 'a'), '원본');
+    return true;
+  } };
+  await agent.workspace.run('read_file', { path: 'drafts/a' }, ctx);
+  await assert.rejects(agent.workspace.run('edit_file', { path: 'drafts/a', before: '원본', after: '수정' }, ctx), /폴더가 변경/);
+  assert.equal(await readFile(join(parent, 'a'), 'utf8'), '원본');
+  assert.equal(await readFile(join(root, 'archived/a'), 'utf8'), '원본');
+});

@@ -98,8 +98,8 @@ async function main() {
     return;
   }
   const url = endpoint(opts['base-url'] ?? process.env.WRITER_BASE_URL ?? DEFAULT_URL);
-  const available = await models(url, !opts['no-start']);
-  if (cmd === 'models') return print(available.join('\n'));
+  const discover = signal => models(url, !opts['no-start'], signal);
+  if (cmd === 'models') return print((await discover()).join('\n'));
   const interactive = cmd !== 'exec';
   if (opts.commands && !interactive) throw new Error('--commands는 실행 승인용 대화형 터미널이 필요합니다.');
   if (interactive && (!process.stdin.isTTY || !process.stdout.isTTY)) throw new Error('대화형 모드는 터미널이 필요합니다. 파이프에서는 writer exec - 를 사용하세요.');
@@ -113,7 +113,7 @@ async function main() {
   }
   if (!interactive && !first.trim()) throw new Error('빈 요청입니다.');
   const settings = {};
-  if (opts.model) settings.model = one(opts.model, available);
+  let requestedModel = opts.model;
   if (opts.effort) settings.effort = one(opts.effort, efforts);
   if (opts.mode) settings.mode = one(opts.mode, Object.keys(modes));
   if (opts['compact-at']) settings.limit = limit(opts['compact-at']);
@@ -131,27 +131,37 @@ async function main() {
   const sigint = () => interrupt(false);
   process.on('SIGINT', sigint);
   try {
+    const guidance = await instructions(root);
+    await extensions.connect(opts['mcp-config'] && resolve(opts['mcp-config']), root);
     let state;
     if (cmd === 'fork') {
       const copy = store.snapshot(id);
       for (const turn of copy.turns) if (turn.status === 'running') turn.status = 'interrupted';
       state = store.create({ ...copy, id: randomUUID() });
-    } else state = id ? store.open(id) : store.create(fresh({ model: available[0], ...settings }));
+    } else state = id ? store.open(id) : store.create(fresh(settings));
     Object.assign(state.settings, settings);
-    one(state.settings.model, available);
     store.save(state);
-    await extensions.connect(opts['mcp-config'] && resolve(opts['mcp-config']), root);
+    let available;
+    const selectModel = async signal => {
+      available ??= await discover(signal);
+      const selected = requestedModel || state.settings.model || available[0];
+      if (!available.includes(selected)) throw new Error(`모델 ${selected}을 사용할 수 없습니다. /model 또는 -m 으로 선택하세요: ${available.join(', ')}`);
+      state.settings.model = selected;
+      requestedModel = undefined;
+      store.save(state);
+    };
     if (interactive) terminal = new Terminal(interrupt);
     const confirm = async description => {
       if (!terminal) return false;
       err(description);
       return (await terminal.line('허용할까요? [y/N] ', true))?.trim().toLowerCase() === 'y';
     };
-    const agent = new Agent({ url, store, workspace: new Workspace(root), guidance: await instructions(root),
+    const agent = new Agent({ url, store, workspace: new Workspace(root), guidance,
       extensions, commands: Boolean(opts.commands), search: Boolean(opts.search), permission, allowMcp: Boolean(opts['allow-mcp']), confirm, notice: err });
     const turn = async prompt => {
       controller = new AbortController();
       try {
+        await selectModel(controller.signal);
         const output = await agent.turn(state, prompt, controller.signal, delta => {
           if (interactive && !opts.json) process.stdout.write(stripVTControlCharacters(delta));
         });
@@ -161,8 +171,10 @@ async function main() {
       } finally { controller = null; }
     };
     if (!interactive) return await turn(first);
-    err('Writing Agent · ' + root + '\n' + state.settings.model + ' · ' + state.settings.effort + ' · /help');
-    if (first) await turn(first);
+    err('Writing Agent · ' + root + '\n' + (requestedModel || state.settings.model || '자동 모델') + ' · ' + state.settings.effort + ' · /help');
+    if (first) {
+      try { await turn(first); } catch (error) { err(error.message); }
+    }
     while (!terminal.closed) {
       const line = await terminal.line('writer › ');
       if (line === null) break;
@@ -175,14 +187,19 @@ async function main() {
         switch (command) {
           case '/quit': case '/exit': return;
           case '/help': print(commands); break;
-          case '/model': if (arg) s.model = one(arg, available); print(s.model + '\n' + available.join(' · ')); break;
+          case '/model': {
+            controller = new AbortController();
+            try { available = await discover(controller.signal); } finally { controller = null; }
+            if (arg) { s.model = one(arg, available); requestedModel = undefined; }
+            print((requestedModel || s.model || available[0]) + '\n' + available.join(' · ')); break;
+          }
           case '/effort': if (arg) s.effort = one(arg, efforts); print(s.effort + '\n' + efforts.join(' · ')); break;
           case '/mode': if (arg) s.mode = one(arg, Object.keys(modes)); print(s.mode + '\n' + Object.keys(modes).join(' · ')); break;
           case '/status': print(JSON.stringify({ session: state.id, ...s, turns: state.turns.length,
             last_usage: state.usage, permission: agent.permission, search: agent.search }, null, 2)); break;
           case '/compress': case '/compact':
             controller = new AbortController();
-            try { if (!await agent.compact(state, controller.signal)) print('압축할 새 내용이 없습니다.'); }
+            try { await selectModel(controller.signal); if (!await agent.compact(state, controller.signal)) print('압축할 새 내용이 없습니다.'); }
             finally { controller = null; } break;
           case '/auto':
             if (arg === 'on' || arg === 'off') s.auto = arg === 'on';
@@ -194,6 +211,7 @@ async function main() {
           case '/history': print(state.turns.map((t, i) => `${i + 1}. [${t.status}] ${t.prompt.replace(/\s+/g, ' ').slice(0, 80)}`).join('\n')); break;
           case '/show': {
             const t = state.turns[Number(arg) - 1]; if (!t) throw new Error('/show 턴번호');
+            if (t.status === 'interrupted') print('[중단된 턴]');
             print(t.prompt + '\n\n' + transcript(t)); break;
           }
           case '/diff': print(state.turns.flatMap(t => t.patches).join('\n') || '이 세션에서 수정한 파일이 없습니다.'); break;
@@ -203,7 +221,7 @@ async function main() {
           case '/resume': {
             const target = !arg || arg === 'last' ? store.list().find(row => row.id !== state.id)?.id : arg;
             if (!target) throw new Error('이어서 쓸 다른 세션이 없습니다.');
-            state = store.open(target); agent.workspace = new Workspace(root); print(state.id); break;
+            state = store.open(target); requestedModel = undefined; agent.workspace = new Workspace(root); print(state.id); break;
           }
           case '/paste': {
             const lines = [];
