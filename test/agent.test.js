@@ -354,3 +354,180 @@ test('publication rejects a replaced parent directory and leaves the original do
   assert.equal(await readFile(join(parent, 'a'), 'utf8'), '원본');
   assert.equal(await readFile(join(root, 'archived/a'), 'utf8'), '원본');
 });
+
+test('150000 default upgrades old snapshots and saved defaults while honoring explicit limits', async t => {
+  const { state, store } = await fixture(t);
+  const scope = 'http://test';
+  const insert = store.db.prepare('INSERT OR REPLACE INTO preferences VALUES (?,?,?)');
+  for (const [saved, expected] of [[24000, 150000], [19000, 19000]]) {
+    insert.run(scope, 'limit', String(saved));
+    assert.equal(store.defaultsFor(scope).limit, expected);
+    const legacy = { ...state, settings: { ...state.settings, limit: saved, auto: false } };
+    delete legacy.compactDefaultsVersion;
+    store.db.prepare('UPDATE sessions SET body=? WHERE id=?').run(JSON.stringify(legacy), state.id);
+    assert.equal(store.snapshot(state.id).settings.limit, expected);
+    assert.equal(store.snapshot(state.id).settings.auto, false);
+  }
+  assert.equal(fresh().settings.limit, 150000);
+  store.remember(state, scope, { limit: 24000 });
+  assert.equal(store.snapshot(state.id).settings.limit, 24000);
+  assert.equal(store.defaultsFor(scope).limit, 24000);
+});
+
+test('usage calibration uses input only, counts changes, and ignores encrypted transport bytes', async () => {
+  const { measure } = await import('../lib/tokens.js');
+  const state = { covered: 0 };
+  const body = { model: 'test', instructions: 'write', tools: [], input: [{ role: 'user', content: '원고' }] };
+  const original = measure(body, state);
+  state.tokenAnchor = { covered: 0, model: body.model, local: original.local, actual: 700 };
+  state.usage = { input_tokens: 700, total_tokens: 49000, cached_tokens: 600 };
+  assert.equal(measure(body, state).count, 700);
+  body.input.push({ type: 'reasoning', encrypted_content: 'a'.repeat(120000) });
+  const before = measure(body, state);
+  assert.ok(before.count < 750);
+  body.input.push({ role: 'user', content: '새 메모 '.repeat(25) });
+  const after = measure(body, state);
+  assert.equal(after.count, before.count + after.local - before.local);
+  assert.ok(after.count > before.count);
+  assert.equal(measure({ ...body, model: 'another' }, state).count, after.local);
+});
+
+test('preflight counts can suppress false compaction and unsupported routes are queried once', async t => {
+  const { agent, state } = await fixture(t, { limit: 1200 });
+  const prompt = '한국어 원고 '.repeat(500);
+  let checks = 0;
+  agent.countInput = async () => { checks++; return 1100; };
+  const requests = backend(t, () => [msg('완성')]);
+  assert.equal(await agent.turn(state, prompt, signal, () => {}), '완성');
+  assert.equal(checks, 1);
+  assert.equal(requests.length, 1);
+  assert.equal(state.covered, 0);
+  t.mock.restoreAll();
+  const { inputCounter } = await import('../lib/api.js');
+  let hits = 0;
+  t.mock.method(globalThis, 'fetch', async () => { hits++; return new Response('', { status: 404 }); });
+  const count = inputCounter(endpoint());
+  assert.equal(await count({}, signal), null);
+  assert.equal(await count({}, signal), null);
+  assert.equal(hits, 1);
+});
+
+test('a bigger summary cannot replace the active checkpoint, or trigger a second identical summary', async t => {
+  const { agent, state } = await fixture(t, { limit: 1000 });
+  const original = 'source paragraph '.repeat(1300);
+  state.turns.push({ prompt: original, items: [], status: 'running', patches: [] });
+  const requests = backend(t, () => [msg(original.repeat(2))]);
+  assert.equal(await agent.compact(state, signal, 'auto'), false);
+  const calls = requests.length;
+  assert.ok(calls > 0);
+  assert.equal(state.covered, 0);
+  assert.equal(state.summary, '');
+  assert.equal(await agent.compact(state, signal, 'auto'), false);
+  assert.equal(requests.length, calls);
+});
+
+test('long active manuscripts stay recoverable without full reinsertion, and file receipts survive', async t => {
+  const { agent, state } = await fixture(t, { limit: 2000 });
+  const source = '인용 [125] “갈대가 흔들렸다.”';
+  const original = '요청: 원고 교정\n' + '중간 원고 '.repeat(1100) + source + '\n' + '뒷부분 '.repeat(800);
+  state.turns.push({ prompt: original, items: [call('read_file', {path:'handoff.md'}, 'done'),
+    {type:'function_call_output', call_id:'done', output:'승인본은 release.md'}], status:'running', patches:[] });
+  backend(t, () => [msg('요청은 교정. 인용은 원본 1번 턴에서 확인한다.')]);
+  const before = agent.context(state);
+  assert.ok(await agent.compact(state, signal, 'overflow', before));
+  const body = agent.body(state);
+  assert.ok(agent.context(state).count < before.count);
+  assert.ok(!JSON.stringify(body.input).includes(original.slice(50, 3000)));
+  assert.match(JSON.stringify(body.input), /release.md/);
+  const found = await agent.workspace.run('read_turn', {turn:1,query:'[125]'}, {state});
+  assert.ok(found.matches[0].text.includes(source));
+  assert.equal(state.turns[0].prompt, original);
+});
+
+test('default auto compaction crosses 150k input tokens, independent of UTF-8 byte length', async t => {
+  const { state, agent, store } = await fixture(t);
+  const calls = backend(t, body => body.instructions.startsWith('Create a concise handoff')
+    ? [msg('원문은 1번 턴에 보관되어 있다.')] : [msg('완료')]);
+  await agent.turn(state, ' sample'.repeat(145000), signal, () => {});
+  assert.equal(state.covered, 0);
+  assert.equal(calls.length, 1);
+  const next = store.create(fresh({ model }));
+  await agent.turn(next, ' sample'.repeat(151000), signal, () => {});
+  assert.ok(next.covered > 0);
+  assert.ok(calls.at(-1).input.every(i => String(i.content).length < 10000));
+});
+
+test('progress identifies the file, signals completion, and keeps commentary separate from the answer', async t => {
+  const { agent, state, root } = await fixture(t);
+  const notices = [], text = [];
+  agent.notice = line => notices.push(line);
+  await writeFile(join(root, 'notes.md'), '원문');
+  backend(t, (_body, n) => n === 1 ? [{ ...msg('자료를 확인합니다.'), phase: 'commentary' },
+    call('read_file', { path: 'notes.md' }, 'read')] : [{ ...msg('완료'), phase: 'final_answer' }]);
+  const result = await agent.turn(state, '원고 확인', signal, (delta, phase) => text.push([delta, phase]));
+  assert.equal(result, '완료');
+  assert.deepEqual(text, [['자료를 확인합니다.', 'commentary'], ['완료', 'final_answer']]);
+  assert.ok(notices.some(line => line.includes('notes.md · 시작')));
+  assert.ok(notices.some(line => line.includes('notes.md · 완료 · 2자')));
+  assert.ok(notices.some(line => line.includes('모델 응답 대기')));
+});
+
+test('per-item streaming fills missing final text and suffixes once, with the correct phase', async t => {
+  const notes = {...msg('진행 중'), phase:'commentary'}, final = {...msg('최종 원고'), phase:'final_answer'};
+  for (const hasFinalDelta of [true,false]) {
+    const events = [
+      {type:'response.output_item.added',output_index:0,item:notes},
+      {type:'response.output_text.delta',output_index:0,content_index:0,delta:'진행 중'},
+      {type:'response.output_item.done',output_index:0,item:notes},
+      {type:'response.output_item.added',output_index:1,item:final},
+      ...(hasFinalDelta ? [{type:'response.output_text.delta',output_index:1,content_index:0,delta:'최종 '}] : []),
+      {type:'response.output_item.done',output_index:1,item:final},
+      {type:'response.completed',response:{status:'completed',output:[notes,final]}},
+    ];
+    const mock=t.mock.method(globalThis,'fetch',async()=>new Response(events.map(e=>'data: '+JSON.stringify(e)+'\n\n').join('')));
+    const visible = {commentary:'', final_answer:''};
+    await respond(endpoint(),{},signal,(text,phase)=>{visible[phase]+=text;});
+    assert.deepEqual(visible,{commentary:'진행 중',final_answer:'최종 원고'});
+    mock.mock.restore();
+  }
+});
+
+test('a saved handoff can be re-compacted when the resumed model has a smaller context window', async t => {
+  const {state,agent}=await fixture(t);
+  state.turns.push({prompt:'long draft',items:[msg('old response')],status:'done',patches:[]});
+  state.covered=2;
+  state.summary='accepted manuscript '.repeat(700);
+  const requests=backend(t,body=>{
+    if (JSON.stringify(body.input).length>4500) return new Response('context_length_exceeded',{status:400});
+    if (body.instructions.startsWith('Create a concise handoff')) return [msg('Approved draft. Original in turn 1.')];
+    assert.ok(body.input.some(i=>i.content==='계속'));
+    return [msg('완료')];
+  });
+  assert.equal(await agent.turn(state,'계속',signal,()=>{}),'완료');
+  assert.ok(state.summary.length<1000);
+  assert.ok(requests.length < 24);
+});
+
+test('a silent model request resumes heartbeat messages after streamed commentary', async t => {
+  const {agent} = await fixture(t);
+  t.mock.timers.enable({apis:['Date','setInterval']});
+  const notices=[];
+  agent.notice=line=>notices.push(line);
+  let finish, started;
+  const visible = new Promise(done=>{started=done;});
+  const encoder = new TextEncoder();
+  t.mock.method(globalThis,'fetch',async()=>new Response(new ReadableStream({
+    start(controller) {
+      const send=e=>controller.enqueue(encoder.encode('data: '+JSON.stringify(e)+'\n\n'));
+      send({type:'response.output_item.added',output_index:0,item:{phase:'commentary'}});
+      send({type:'response.output_text.delta',output_index:0,delta:'확인 중'});
+      finish=()=>{send({type:'response.completed',response:{status:'completed',output:[]}}); controller.close();};
+    }
+  })));
+  const work=agent.request({},signal,'waiting',()=>started());
+  await visible;
+  t.mock.timers.tick(10000);
+  assert.match(notices.at(-1),/경과 10초/);
+  finish();await work;
+  const count=notices.length;t.mock.timers.tick(20000);assert.equal(notices.length,count);
+});
