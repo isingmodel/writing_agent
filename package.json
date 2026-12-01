@@ -1,0 +1,20 @@
+{
+  "name": "writing-agent-cli",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "writer": "./bin/writer.js"
+  },
+  "scripts": {
+    "start": "node bin/writer.js",
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "diff": "^8.0.4"
+  }
+}
