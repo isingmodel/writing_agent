@@ -4,6 +4,8 @@ import { realpath, writeFile, readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { commandSpelling, fileInput } from '../lib/file-input.js';
 import { commandHelp, resolveCommand } from '../lib/commands.js';
+import { canRequestFast, capabilityLabel, checkFast, fastInfo, formatCheck, requestTier, tierLabel } from '../lib/fast-mode.js';
+import { isFastTier } from '../lib/model-catalog.js';
 import { taskSummary } from '../lib/task-summary.js';
 import { Terminal } from '../lib/terminal.js';
 import { randomUUID } from 'node:crypto';
@@ -16,12 +18,14 @@ import { goalStatus } from '../lib/goals.js';
 import { assertContained } from '../lib/manuscript.js';
 import { Extensions } from '../lib/mcp.js';
 
-const usage = `writer [chat|exec|resume|fork|sessions|models|login|proxy] [options] [prompt]
+const usage = `writer [chat|exec|resume|fork|sessions|models|login|proxy|fast] [options] [prompt]
   writer                                대화형 글쓰기
   writer exec "요청"                    한 번 실행 (writer exec - 는 표준입력)
   writer resume [ID|last]                세션 이어쓰기
   writer fork [ID|last]                  독립 사본으로 이어쓰기
   writer models | sessions               모델 또는 현재 폴더의 세션 목록
+  writer fast list [--json]               모델별 Fast 지원 정보 조회
+  writer fast check [-m ID] [--json]      짧은 실제 요청 1건으로 Fast 등급 확인
   writer login | proxy [start|stop|status]  openai-oauth 로그인 및 프록시 관리
 
   -C, --cwd DIR         원고 작업 폴더
@@ -86,7 +90,7 @@ async function main() {
   if (opts.version) return print('writer ' + JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8')).version);
   if (opts.fullscreen && opts['no-alt-screen']) throw new Error('전체 화면 옵션은 하나만 지정하세요.');
   if (opts.json && opts.jsonl) throw new Error('--json과 --jsonl 중 하나를 선택하세요.');
-  const known = ['chat', 'exec', 'resume', 'fork', 'sessions', 'models', 'login', 'proxy'];
+  const known = ['chat', 'exec', 'resume', 'fork', 'sessions', 'models', 'login', 'proxy', 'fast'];
   const entry = positionals[0];
   if (entry === 'e') positionals[0] = 'exec';
   const cmd = known.includes(positionals[0]) ? positionals.shift() : 'chat';
@@ -104,6 +108,31 @@ async function main() {
   const url = endpoint(opts['base-url'] ?? process.env.WRITER_BASE_URL ?? DEFAULT_URL);
   const discover = signal => models(url, !opts['no-start'], signal);
   if (cmd === 'models') return print([...((await discover()).keys())].join('\n'));
+  if (cmd === 'fast') {
+    if (opts.jsonl) throw new Error('writer fast의 구조화된 출력에는 --json을 사용하세요.');
+    const action = positionals[0] ?? 'list';
+    if (positionals.length > 1 || !['list', 'check'].includes(action)) throw new Error('사용법: writer fast list 또는 writer fast check [-m 모델] [--json]');
+    const signal = AbortSignal.timeout(60000);
+    const catalog = await discover(signal);
+    if (action === 'list') {
+      const entries = [...catalog.values()];
+      print(opts.json ? JSON.stringify(entries.map(fastInfo))
+        : entries.map(model => model.id + ' · ' + capabilityLabel(model)).join('\n'));
+      return;
+    }
+    let id = opts.model;
+    if (!id) {
+      const store = new Store(root);
+      try { id = store.preference(url, 'model') || catalog.keys().next().value; }
+      finally { store.close(); }
+    }
+    const model = catalog.get(id);
+    if (!model) throw new Error('프록시 모델 목록에 없습니다: ' + id);
+    const report = await checkFast(url, model, signal);
+    print(opts.json ? JSON.stringify(report) : formatCheck(model, report));
+    if (report.result !== 'applied') process.exitCode = 2;
+    return;
+  }
   const interactive = cmd !== 'exec';
   if (opts.jsonl && interactive) throw new Error('--jsonl은 writer exec에서 사용할 수 있습니다.');
   if (opts.commands && !interactive) throw new Error('--commands는 실행 승인용 대화형 터미널이 필요합니다.');
@@ -127,6 +156,7 @@ async function main() {
   let requestedModel = opts.model;
   if (opts.fast && opts['no-fast']) throw new Error('--fast와 --no-fast 중 하나만 사용하세요.');
   let requestedFast = Boolean(opts.fast);
+  let explicitStandard = Boolean(opts['no-fast']);
   if (opts['no-fast']) settings.fast = false;
   let requestedEffort = opts.effort && one(opts.effort, efforts);
   if (opts.mode) settings.mode = one(opts.mode, Object.keys(modes));
@@ -185,16 +215,20 @@ async function main() {
     if (permissionFlag && interactive) store.setPreferences(workspaceScope, { permission: permissionFlag });
     let available, loading;
     let displayStatus = store.preference('terminal', 'statusline') ?? true;
-    let observedTier, runningPlan;
+    let runningPlan;
+    const lastTier = () => {
+      const last = state.lastServiceTier;
+      return last?.provider === url && last.model === displayedModel() ? last : null;
+    };
     const status = () => {
       const settings = state.settings;
       const model = available?.get(displayedModel());
-      const requestedTier = settings.fast && model?.fast !== false ? 'priority' : 'default';
+      const requestedTier = requestTier(model, settings.fast, explicitStandard);
       const next = agent.context(state);
-      const last = state.lastServiceTier;
-      const tier = effectiveTier() ?? (last?.provider === url && last.model === settings.model ? last.tier : undefined);
+      const last = lastTier();
+      const tier = last?.tier ?? null;
       if (!terminal.surface) return print(JSON.stringify({ session: state.id, ...settings, file: state.attachedFile,
-        turns: state.turns.length, next_context: next, service_tier: { requested: requestedTier, effective: tier, fast_supported: model?.fast },
+        turns: state.turns.length, next_context: next, service_tier: { requested: requestedTier ?? null, effective: tier, source: model?.fastSource, fast_supported: model?.fastSource === 'unreported' ? null : model?.fast },
         plan: Boolean(state.planMode), goal: state.goal, last_usage: state.usage, permission: agent.permission, search: agent.search }, null, 2));
       const policy = permissionRows.find(([id]) => id === agent.permission)?.[2];
       const tokenCount = next.count.toLocaleString();
@@ -202,7 +236,8 @@ async function main() {
         '모델              ' + (model?.name || settings.model || '자동') + ' · ' + settings.effort,
         '작업 폴더         ' + root,
         '권한              ' + policy + (state.planMode ? ' · 계획 모드' : ''),
-        '서비스 등급       ' + (requestedTier === 'priority' ? 'Fast 요청' : model?.fast === false ? 'Standard · Fast 미지원' : 'Standard 요청') + (tier ? ' · 적용 ' + tier : ''),
+        '서비스 등급       ' + (isFastTier(requestedTier) ? 'Fast 요청' : !model && settings.fast ? 'Fast 설정 · 카탈로그 미조회' : model?.fastSource === 'catalog' && !model.fast ? 'Standard · Fast 미지원' : 'Standard'),
+        '직전 작업 등급    ' + (last ? tierLabel(tier) : '확인 기록 없음'),
         '문맥              약 ' + tokenCount + ' 입력 토큰 · ' + (settings.auto ? settings.limit.toLocaleString() + '에서 자동 압축' : '자동 압축 끔'),
         '세션              ' + state.id,
         ...(state.attachedFile ? ['선택한 파일       ' + state.attachedFile] : []),
@@ -210,7 +245,6 @@ async function main() {
       terminal.surface.write('세션 상태', 'bold');
       print(labels.join('\n'));
     };
-    const effectiveTier = () => observedTier?.session === state.id && observedTier.model === displayedModel() ? observedTier.tier : undefined;
     const refreshCatalog = (signal, force = false) => {
       if (available && !force) return Promise.resolve(available);
       loading ??= discover(signal).then(catalog => { available = catalog; return catalog; }).finally(() => { loading = null; });
@@ -225,7 +259,7 @@ async function main() {
       const selected = displayedModel();
       if (!catalog.has(selected)) throw new Error(`모델 ${selected}을 사용할 수 없습니다. /model 또는 -m 으로 선택하세요: ${[...catalog.keys()].join(', ')}`);
       const model = catalog.get(selected);
-      if (requestedFast && !model.fast) throw new Error(model.name + '에서 Fast를 사용할 수 없습니다.');
+      if (requestedFast && !canRequestFast(model)) throw new Error(model.name + '에서 Fast를 사용할 수 없습니다.');
       const preferred = selected === state.settings.model ? state.settings.effort
         : savedEffort(selected) ?? state.settings.effort;
       const effort = requestedEffort ? one(requestedEffort, model.levels)
@@ -240,8 +274,8 @@ async function main() {
       return model;
     };
     function setServiceTier(model) {
-      agent.serviceTier = model.fast ? state.settings.fast ? 'priority' : 'default' : undefined;
-      if (state.settings.fast && !model.fast) err(model.name + '에서 Fast를 사용할 수 없어 Standard로 진행합니다.');
+      agent.serviceTier = requestTier(model, state.settings.fast, explicitStandard);
+      if (state.settings.fast && !canRequestFast(model)) err(model.name + '에서 Fast를 사용할 수 없어 Standard로 진행합니다.');
     }
     const confirm = async description => {
       terminal?.surface?.working('');
@@ -290,11 +324,11 @@ async function main() {
       }
     };
     if (terminal) {
-      terminal.commandAllowed = id => id !== '/fast' || Boolean(available?.get(displayedModel())?.fast);
+      terminal.commandAllowed = id => id !== '/fast' || canRequestFast(available?.get(displayedModel()));
       terminal.cancel = () => interrupt(false);
       terminal.footer = () => displayStatus ? [available?.get(displayedModel())?.name ?? displayedModel() ?? '자동 모델',
-        state.settings.effort, state.settings.fast && available?.get(displayedModel())?.fast
-          ? effectiveTier() === 'priority' ? 'Fast' : effectiveTier() ? 'Standard 적용' : 'Fast 요청' : '',
+        state.settings.effort, state.settings.fast && canRequestFast(available?.get(displayedModel()))
+          ? (!terminal.active && isFastTier(lastTier()?.requested) && lastTier()?.tier ? tierLabel(lastTier().tier) : 'Fast 요청') : '',
         terminal.active && runningPlan !== Boolean(state.planMode)
           ? state.planMode ? '다음 요청부터 계획' : '다음 요청부터 편집' : state.planMode ? '계획 모드' : '', agent.permission === 'auto-edit' ? '자동 편집' : agent.permission === 'read-only' ? '읽기 전용' : '',
         state.name || (root.length > 34 ? '…' + root.slice(-33) : root)].filter(Boolean).join('  ·  ') : '';
@@ -360,7 +394,6 @@ async function main() {
         if (terminal) terminal.active = text => { steering.push(text); err('현재 작업에 지시 추가'); };
         ui?.working('모델 연결 중');
         const model = await selectModel(controller.signal);
-        observedTier = undefined;
         setServiceTier(model);
         started = Date.now();
         emit({ type: 'turn.started', session: state.id });
@@ -378,11 +411,11 @@ async function main() {
             if (interactive && !opts.json && !opts.jsonl && !ui) process.stdout.write(stripVTControlCharacters(delta));
           }
         }, () => steering.splice(0));
-        observedTier = { session: state.id, model: model.id, tier: state.turns[turnIndex]?.serviceTier };
+        const tiers = { requested: lastTier()?.requested ?? null, effective: lastTier()?.tier ?? null };
         if (ui) { ui.flush(); ui.working(''); }
         if (opts['output-last-message']) await writeFile(resolve(root, opts['output-last-message']), output + '\n');
-        if (opts.jsonl) emit({ type: 'turn.completed', session: state.id, model: state.settings.model, text: output, usage: state.usage });
-        else if (opts.json) stdoutLine(JSON.stringify({ session: state.id, model: state.settings.model, text: output, usage: state.usage }));
+        if (opts.jsonl) emit({ type: 'turn.completed', session: state.id, model: state.settings.model, text: output, usage: state.usage, service_tier: tiers });
+        else if (opts.json) stdoutLine(JSON.stringify({ session: state.id, model: state.settings.model, text: output, usage: state.usage, service_tier: tiers }));
         else if (interactive) { if (!ui) process.stdout.write('\n'); }
         else print(output);
       } catch (error) {
@@ -580,25 +613,49 @@ async function main() {
             print(path); break;
           }
           case '/open': await turn(line.trimStart().slice(spelling.length).trimStart(), { open: true }); break;
-          case '/fast':
+          case '/fast': {
+            const action = arg ? one(arg, ['on', 'off', 'status', 'check']) : s.fast ? 'off' : 'on';
+            if (action === 'off') {
+              store.remember(state, url, { fast: false });
+              requestedFast = false;
+              explicitStandard = true;
+              print('Fast 요청 · off');
+              break;
+            }
+            if (action === 'status') {
+              const model = available?.get(displayedModel());
+              const last = lastTier();
+              print([displayedModel() || '미선택 모델', 'Fast 요청 설정 · ' + (s.fast ? 'on' : 'off'),
+                '지원 근거 · ' + capabilityLabel(model),
+                '직전 작업 적용 등급 · ' + (last ? tierLabel(last.tier) : '확인 기록 없음'),
+                '/fast check로 현재 연결에서 실제 적용 여부를 확인할 수 있습니다.'].join('\n'));
+              break;
+            }
+            controller = new AbortController();
+            try {
+              const catalog = await refreshCatalog(controller.signal, action === 'check');
+              const id = displayedModel();
+              const model = catalog.get(id);
+              if (!model) throw new Error('프록시 모델 목록에 없습니다: ' + id);
+              if (action === 'check') {
+                if (canRequestFast(model)) err('원고 없이 짧은 합성 요청으로 Fast를 확인합니다…');
+                print(formatCheck(model, await checkFast(url, model, controller.signal)));
+              } else {
+                if (!canRequestFast(model)) throw new Error('현재 모델에서 Fast를 사용할 수 없습니다.');
+                store.remember(state, url, { fast: true });
+                requestedFast = false;
+                explicitStandard = false;
+                print('Fast 요청 · on · ' + capabilityLabel(model));
+              }
+            } finally { controller = null; }
+            break;
+          }
           case '/model':
           case '/effort': {
             controller = new AbortController();
             let catalog;
             try { catalog = await refreshCatalog(controller.signal, command === '/model'); } finally { controller = null; }
             const current = displayedModel();
-            if (command === '/fast') {
-              const preference = arg ? one(arg, ['on', 'off', 'status']) : s.fast ? 'off' : 'on';
-              if (preference === 'on' && !catalog.get(current)?.fast) throw new Error('현재 모델에서 Fast를 사용할 수 없습니다.');
-              if (preference !== 'status') {
-                store.remember(state, url, { fast: preference === 'on' });
-                requestedFast = false;
-                observedTier = undefined;
-              }
-              const supported = catalog.get(current)?.fast;
-              print('Fast · ' + (!supported ? '현재 모델 미지원' : state.settings.fast ? 'on' : 'off') + (state.settings.fast && effectiveTier() && effectiveTier() !== 'priority' ? ' · Standard 적용' : ''));
-              break;
-            }
             const modelRows = [...catalog.values()].map(item => [item.id, item.description, item.name]);
             const modelPicker = () => terminal.choose('모델과 추론 강도 선택', modelRows, current, { numbered: true });
             let model = command === '/model' && arg ? one(arg, [...catalog.keys()]) : command === '/model' ? await modelPicker() : current;
@@ -631,7 +688,6 @@ async function main() {
                 store.save(state);
               } else store.remember(state, url, { model, effort });
               requestedModel = requestedEffort = undefined;
-              observedTier = undefined;
               if (!terminal.surface) print(model + ' · ' + state.settings.effort);
               break;
             }

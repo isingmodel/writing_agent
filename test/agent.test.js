@@ -586,7 +586,7 @@ test('SSE tier rejection during compaction retries Standard and retains tier wit
   });
   assert.equal(await agent.turn(state, '이어 줘', signal, () => {}), '개정안');
   assert.equal(state.usage, null);
-  assert.deepEqual(state.lastServiceTier, {model,provider:endpoint(),tier:'default'});
+  assert.deepEqual(state.lastServiceTier, {model,provider:endpoint(),requested:'priority',tier:'default'});
   assert.equal(state.turns.at(-1).serviceTier, 'default');
   assert.ok(state.covered > 0);
   assert.equal(requests[0].service_tier, 'priority');
@@ -601,4 +601,18 @@ test('SSE tier refusal after visible output interrupts without replaying the req
   await assert.rejects(agent.turn(state, '초안', signal, () => {}), /Priority unavailable/);
   assert.equal(requests.length, 1);
   assert.equal(state.turns[0].partial, '초안');
+});
+
+test('a provider advertising fast may report fast or priority without a downgrade; omission clears stale evidence', async t => {
+  const {agent,state}=await fixture(t);
+  const observations = ['fast','priority',null];
+  agent.serviceTier='fast';
+  const requests=backend(t, () => Response.json({status:'completed',service_tier:observations.shift(),output:[msg('완료')]}));
+  for (const tier of ['fast','priority',null]) {
+    await agent.turn(state,'짧은 요청',signal,()=>{});
+    assert.equal(state.lastServiceTier.tier,tier);
+    assert.equal(state.lastServiceTier.requested,'fast');
+    assert.equal(state.turns.at(-1).serviceTier,tier);
+  }
+  assert.deepEqual(requests.map(r=>r.service_tier), ['fast','fast','fast']);
 });

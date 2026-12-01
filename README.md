@@ -87,7 +87,9 @@ writer › 첫 번째 요청에서 유지하기로 한 표현을 원문 그대�
 
 ### Fast 모드
 
-현재 모델이 Fast 서비스 등급을 지원하면 `/fast`로 켜거나 끕니다. `/fast status`와 `/status`에서 요청과 적용 상태를 확인할 수 있습니다. 비대화형 실행에서는 `writer exec --fast "요청"`으로 우선 처리 등급을 요청하거나 `--no-fast`로 표준 등급을 요청합니다. Fast 적용 여부는 계정과 프록시의 응답에 따릅니다. 서버가 Standard를 적용하면 실제 처리 등급을 표시합니다. 답변 출력 전에 Fast 등급을 거절하면 Standard로 한 번 다시 요청합니다. 프록시가 모델의 지원 등급을 제공하면 그 정보를 우선 사용하고, 식별자만 반환하는 openai-oauth 2.0에서는 Writer가 확인한 Codex 모델 목록을 사용합니다.
+대화형에서 `/fast on`, 비대화형에서 `writer exec --fast -m gpt-6.2-sol "요청"`으로 Fast를 요청합니다. `writer fast list`는 모델별 지원 정보와 그 출처를 보여 줍니다. **실제 적용 여부**는 `writer fast check -m gpt-6.2-sol --json` 또는 대화 중 `/fast check`로 확인하세요. 진단은 원고 없이 짧은 모델 요청 한 건을 사용하고, `result: "applied"`일 때만 Fast로 확인합니다.
+
+일반 작업은 `/fast status` 또는 `exec --json`의 `service_tier.effective`로 결과를 확인할 수 있습니다. `default`는 Standard 처리이며 등급 미보고는 `null`입니다. 이번 OAuth 실측에서 4개 모델 모두 `priority` 요청에 `default`로 응답했습니다. [조사 결과와 진단 사용법](docs/fast-mode.md)
 
 ### 압축과 저장
 
