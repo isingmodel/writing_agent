@@ -531,3 +531,20 @@ test('a silent model request resumes heartbeat messages after streamed commentar
   finish();await work;
   const count=notices.length;t.mock.timers.tick(20000);assert.equal(notices.length,count);
 });
+
+test('steering skips outstanding writes and sends matched tool results to the next request', async t => {
+  const {state,agent,root} = await fixture(t);
+  agent.permission = 'auto-edit';
+  const queue = [];
+  const requests = backend(t, (_body, index) => {
+    if (index === 1) {
+      queue.push('저장하지 말고 대화에만 써 주세요.');
+      return [call('write_file', {path:'draft.md',text:'초안'}, 'stale')];
+    }
+    return [msg('대화 전용 초안')];
+  });
+  assert.equal(await agent.turn(state, '초안을 파일에 써 줘', signal, () => {}, () => queue.splice(0)), '대화 전용 초안');
+  await assert.rejects(readFile(join(root,'draft.md')), {code:'ENOENT'});
+  assert.match(requests[1].input.find(item => item.call_id === 'stale' && item.type === 'function_call_output').output, /Skipped/);
+  assert.equal(requests[1].input.at(-1).content, '저장하지 말고 대화에만 써 주세요.');
+});

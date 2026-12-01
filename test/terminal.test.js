@@ -162,3 +162,40 @@ test('resumed exec overrides stay out of stored checkpoints, including on failur
   store.release();
   assert.equal(await exec(unbound.id, ['--effort','high']), 'a/high');
 });
+
+test('Tab saves a literal multiline follow-up through a later approval', async t => {
+  const input = new PassThrough(), output = new PassThrough();
+  output.resume();
+  const tty = new Terminal(() => false, input, output);
+  t.after(() => tty.rl.close());
+  tty.active = () => assert.fail('Tab steered the active request');
+  input.write('\x1b[200~first\nsecond\x1b[201~\t');
+  const approval = tty.line('승인? ', true);
+  input.write('n\r');
+  assert.equal(await approval, 'n');
+  assert.equal(await tty.line('writer › ', false, true), 'first\nsecond');
+});
+
+test('quick file query and double Escape reach their shortcuts', async t => {
+  const input = new PassThrough(), output = new PassThrough();
+  output.resume();
+  const tty = new Terminal(() => false, input, output);
+  t.after(() => tty.rl.close());
+  let open, edited;
+  const ready = new Promise(done => { open = done; });
+  const edit = new Promise(done => { edited = done; });
+  tty.mention = async () => {
+    await ready;
+    assert.equal(await tty.choose('파일 찾기', [['notes.md',''],['doc.md','']], null, {search:true}), 'doc.md');
+  };
+  tty.editPrevious = edited;
+  tty.line('writer › ', false, true);
+  input.write('@doc');
+  open();
+  await new Promise(done => setImmediate(done));
+  assert.equal(tty.choice.query, 'doc');
+  input.write('\r');
+  await new Promise(done => setImmediate(done));
+  tty.key(null, {name:'escape',meta:true,sequence:'\x1b\x1b'});
+  await edit;
+});
