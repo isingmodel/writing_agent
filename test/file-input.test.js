@@ -13,9 +13,9 @@ import { Workspace } from '../lib/tools.js';
 async function setup(t) {
   const base = await realpath(await mkdtemp(join(tmpdir(), 'writer-path-')));
   t.after(() => rm(base, { recursive: true, force: true }));
-  const root = join(base, 'workspace'), dir = join(base, 'Product Proposal');
+  const root = join(base, 'workspace'), dir = join(base, 'Sample Folder');
   await mkdir(root); await mkdir(dir);
-  const path = join(dir, 'Product_Proposal_claude.md');
+  const path = join(dir, 'sample-draft.md');
   await writeFile(path, '원고 첫 문장');
   return { base, root, path, dir };
 }
@@ -71,7 +71,7 @@ test('chat accepts a pasted absolute path offline, resumes it and reads it on th
   const backend = `globalThis.fetch=async (url,init)=>{
     if(url.endsWith('/models')) return Response.json({data:[{id:'local'}]});
     const input=JSON.parse(init.body).input;
-    if(!JSON.stringify(input).includes('Product_Proposal_claude.md')) throw Error('missing file reference');
+    if(!JSON.stringify(input).includes('sample-draft.md')) throw Error('missing file reference');
     const result=input.find(i=>i.type==='function_call_output');
     const output=result?[{type:'message',role:'assistant',content:[{type:'output_text',text:JSON.parse(result.output).text}]}]:
       [{type:'function_call',name:'read_file',arguments:JSON.stringify({path:${JSON.stringify(path)}}),call_id:'r'}];
@@ -98,7 +98,7 @@ test('file-like input never falls through to unknown-command handling, including
   const { root, path } = await setup(t);
   const { commandSpelling } = await import('../lib/file-input.js');
   const { pathToFileURL } = await import('node:url');
-  for (const line of [path, '/missing folder/Proposal/sample.md', '/Users/me/note.md를 요약해줘']) {
+  for (const line of [path, '/missing folder/Proposal/sample.md', '/sample/note.md를 요약해줘']) {
     assert.equal(commandSpelling(line), null);
   }
   await assert.rejects(fileInput('/missing folder/Proposal/sample.md', root), /파일을 찾을 수 없습니다/);

@@ -1,6 +1,6 @@
 # 원고 생성과 수정 시 도구 호출 표시
 
-2026년 12월 2일에 설치된 Codex CLI 0.172.0과 Writer를 108열 × 34행 터미널에서 실행했다. 두 CLI 모두 실제 모델 `gpt-6.2-sol`과 추론 강도 `low`를 사용했다. 아래 PNG는 각 프로세스가 끝낸 턴의 tmux 화면 버퍼와 글자 색상을 같은 글꼴·팔레트로 렌더링한 캡처다.
+2026년 12월 2일에 설치된 Codex CLI 0.172.0과 Writer를 108열 × 34행 터미널에서 실행했다. 두 CLI 모두 실제 모델 `gpt-6.2-sol`과 추론 강도 `low`를 사용했다.
 
 ## 비교 작업
 
@@ -15,13 +15,18 @@
 
 이전 Writer는 두 턴에 각각 도구 완료 행을 5개, 4개 출력했다. 수정한 Writer의 동일 과제에서는 각 턴에 세 블록이 남았다. 새 문서의 줄별 레이블이나 모델이 자발적으로 보낸 중간 설명은 실행마다 달라질 수 있다. 세 실행의 단계별 파일을 직접 읽어 제목·일시·장소가 맞는지 검증했다.
 
-## 터미널 캡처
+## Writer 표시 예시
 
-왼쪽이 Codex, 오른쪽이 Writer다. 같은 Codex 화면을 기준으로 변경 전후를 볼 수 있다.
+다음은 시간만 바꾸는 경우의 출력 예시다. 작업 폴더의 절대 경로 대신 파일명만 표시했다.
 
-| 작업 | 변경 전 비교 | 변경 후 비교 |
-| --- | --- | --- |
-| 세 줄 안내문 생성 | [생성 전 PNG](screenshots/tool-activity/create-before.png) | [생성 후 PNG](screenshots/tool-activity/create-after.png) |
-| 시간·장소 수정 | [수정 전 PNG](screenshots/tool-activity/edit-before.png) | [수정 후 PNG](screenshots/tool-activity/edit-after.png) |
+```text
+• 탐색
+  └ 읽기 · notice.md
+• 수정 · notice.md (+1 -1)
+    2 - 일시: 오후 4시
+    2 + 일시: 오후 5시
+• 탐색
+  └ 읽기 · notice.md
+```
 
 진행 중인 활동은 입력창 위에서 갱신된다. 오류와 승인 요청은 즉시 표시한다. 사람이 읽는 `writer exec`의 stderr에서도 활동을 묶고, `--jsonl`의 `progress`에는 개별 호출의 ID·이름·단계가 남는다. 리디렉션한 stdout에는 최종 답변 또는 선택한 JSON 형식만 기록된다.

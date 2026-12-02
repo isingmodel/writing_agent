@@ -1,2 +1,14 @@
 node_modules/
 .DS_Store
+
+# Local settings and Writer session data
+.env
+.env.*
+!.env.example
+.writing-agent/
+sessions.sqlite
+sessions.sqlite-*
+*.log
+
+# Raw terminal captures can include local paths and manuscript text
+/docs/screenshots/tool-activity/*.png
