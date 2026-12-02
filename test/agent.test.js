@@ -355,23 +355,40 @@ test('publication rejects a replaced parent directory and leaves the original do
   assert.equal(await readFile(join(root, 'archived/a'), 'utf8'), '원본');
 });
 
-test('150000 default upgrades old snapshots and saved defaults while honoring explicit limits', async t => {
+test('200000 default upgrades old snapshots and saved defaults while honoring explicit limits', async t => {
   const { state, store } = await fixture(t);
   const scope = 'http://test';
   const insert = store.db.prepare('INSERT OR REPLACE INTO preferences VALUES (?,?,?)');
-  for (const [saved, expected] of [[24000, 150000], [19000, 19000]]) {
-    insert.run(scope, 'limit', String(saved));
+  for (const [version, saved, expected] of [[0, 24000, 200000], [0, 19000, 19000],
+    [1, 150000, 200000], [1, 24000, 24000], [1, 180000, 180000]]) {
+    insert.run(scope, 'limit', JSON.stringify(version ? { tokens: saved, version } : saved));
     assert.equal(store.defaultsFor(scope).limit, expected);
-    const legacy = { ...state, settings: { ...state.settings, limit: saved, auto: false } };
-    delete legacy.compactDefaultsVersion;
+    const legacy = { ...state, compactDefaultsVersion: version || undefined, settings: { ...state.settings, limit: saved, auto: false } };
+    delete legacy.settings.limitMode;
     store.db.prepare('UPDATE sessions SET body=? WHERE id=?').run(JSON.stringify(legacy), state.id);
     assert.equal(store.snapshot(state.id).settings.limit, expected);
     assert.equal(store.snapshot(state.id).settings.auto, false);
   }
-  assert.equal(fresh().settings.limit, 150000);
-  store.remember(state, scope, { limit: 24000 });
-  assert.equal(store.snapshot(state.id).settings.limit, 24000);
-  assert.equal(store.defaultsFor(scope).limit, 24000);
+  assert.equal(fresh().settings.limit, 200000);
+  for (const limit of [24000, 150000, 200000]) {
+    store.remember(state, scope, { limit, auto: false });
+    assert.deepEqual(store.defaultsFor(scope), { limit, limitMode: 'custom', auto: false });
+    assert.equal(store.snapshot(state.id).settings.limit, limit);
+  }
+  store.remember(state, scope, { limit: 200000, limitMode: 'default', auto: true });
+  store.release();
+  assert.equal(store.open(state.id).settings.limitMode, 'default');
+  assert.deepEqual(store.defaultsFor(scope), { limit: 200000, limitMode: 'default', auto: true });
+});
+
+test('text presets retain arbitrary names across compaction settings migrations', async t => {
+  const { store } = await fixture(t);
+  const scope = 'presets:/writing';
+  store.db.prepare('INSERT INTO preferences VALUES (?,?,?)').run(scope, 'limit', JSON.stringify({ version: 1, tokens: '기존 지시' }));
+  assert.deepEqual(store.preferences(scope), [['limit', '기존 지시']]);
+  store.setPreferences(scope, { limit: '요약 지시', limitMode: '퇴고 지시' });
+  assert.equal(store.preference(scope, 'limit'), '요약 지시');
+  assert.deepEqual(store.preferences(scope), [['limit', '요약 지시'], ['limitMode', '퇴고 지시']]);
 });
 
 test('usage calibration uses input only, counts changes, and ignores encrypted transport bytes', async () => {
@@ -444,15 +461,18 @@ test('long active manuscripts stay recoverable without full reinsertion, and fil
   assert.equal(state.turns[0].prompt, original);
 });
 
-test('default auto compaction crosses 150k input tokens, independent of UTF-8 byte length', async t => {
+test('default auto compaction crosses 200k input tokens, independent of UTF-8 byte length', async t => {
   const { state, agent, store } = await fixture(t);
   const calls = backend(t, body => body.instructions.startsWith('Create a concise handoff')
     ? [msg('원문은 1번 턴에 보관되어 있다.')] : [msg('완료')]);
-  await agent.turn(state, ' sample'.repeat(145000), signal, () => {});
+  let measured = 199999;
+  agent.countInput = async body => body.input.some(item => item.content?.length > 10000) ? measured : 1200;
+  await agent.turn(state, ' sample'.repeat(195000), signal, () => {});
   assert.equal(state.covered, 0);
   assert.equal(calls.length, 1);
   const next = store.create(fresh({ model }));
-  await agent.turn(next, ' sample'.repeat(151000), signal, () => {});
+  measured = 200000;
+  await agent.turn(next, ' sample'.repeat(201000), signal, () => {});
   assert.ok(next.covered > 0);
   assert.ok(calls.at(-1).input.every(i => String(i.content).length < 10000));
 });

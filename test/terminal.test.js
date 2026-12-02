@@ -7,9 +7,104 @@ import { tmpdir } from 'node:os';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
+import { stripVTControlCharacters } from 'node:util';
 import { Terminal } from '../lib/terminal.js';
+import { ownedTail } from '../lib/inline-viewport.js';
+import { columnsOf } from '../lib/terminal-surface.js';
 import { Store, fresh } from '../lib/store.js';
 import { DEFAULT_URL } from '../lib/api.js';
+
+function richTerminal(t, fullscreen = false) {
+  const oldTerm = process.env.TERM;
+  process.env.TERM = 'xterm-256color';
+  t.after(() => { if (oldTerm === undefined) delete process.env.TERM; else process.env.TERM = oldTerm; });
+  const input = new PassThrough(), output = new PassThrough();
+  input.isTTY = output.isTTY = true;
+  Object.assign(output, { columns: 80, rows: 22 });
+  const packets = [];
+  output.on('data', data => packets.push(data.toString()));
+  const tty = new Terminal(() => false, input, output, { fullscreen });
+  t.after(() => tty.rl.close());
+  tty.active = () => {};
+  tty.footer = () => '모델 상태';
+  return { tty, input, output, packets, surface: tty.surface };
+}
+
+test('streamed Korean paragraphs reflow across resizes without changing spaces or emphasis', t => {
+  const { tty, surface, output } = richTerminal(t, true);
+  tty.replaceDraft('입력 중', 2);
+  const source = '그 복잡성이 *필요한지 판별하는 실험*을 설계했다는 데 있습니다.  새 내용을 많이 추가하기보다 그 판단이 첫 두 쪽에서 보이게 하는 것이, 이번 과제에 가장 효과적인 수정입니다.';
+  for (const [i, char] of [...source].entries()) {
+    surface.delta(char, 'answer');
+    if (i === 13 || i === 41 || i === 61) {
+      output.columns = i === 41 ? 67 : 28;
+      output.emit('resize');
+    } else if (i % 7 === 0) surface.render();
+  }
+  surface.delta('\r', 'answer');
+  surface.delta('\n  다음 문단  그대로\n```py\nprint("*값*")\n```\n\\*별표\\*', 'answer');
+  output.emit('resize'); // A real newline can be waiting for the next frame.
+  surface.flush();
+  const expected = ['  ' + source.replaceAll('*', ''), '    다음 문단  그대로', '  ```py', '  print("*값*")', '  ```', '  *별표*'];
+  assert.deepEqual(surface.history.map(stripVTControlCharacters), expected);
+  output.columns = 108;
+  output.emit('resize');
+  assert.deepEqual(surface.history.map(stripVTControlCharacters), expected);
+  assert.equal(tty.rl.line, '입력 중');
+  assert.equal(tty.rl.cursor, 2);
+});
+
+test('transport bursts and typing patch only changed rows and leave the composer visible', t => {
+  const { tty, input, surface, packets } = richTerminal(t);
+  tty.replaceDraft('보충 요청');
+  surface.delta('시작', 'commentary');
+  surface.render();
+  packets.length = 0;
+  for (const char of '가나다라마바사') { surface.working(''); surface.delta(char, 'commentary'); }
+  surface.render();
+  assert.equal(packets.length, 1);
+  assert.doesNotMatch(packets[0], /보충 요청|모델 상태|\x1b\[J/);
+  assert.match(packets[0], /^\x1b\[\?2026h.*가나다라마바사.*\x1b\[\?2026l$/s);
+  packets.length = 0;
+  input.write('!');
+  assert.equal(tty.rl.line, '보충 요청!');
+  assert.doesNotMatch(packets.join(''), /모델 상태|가나다라마바사|\x1b\[J/);
+  packets.length = 0;
+  surface.delta('최종', 'answer');
+  assert.equal(packets.length, 1);
+  assert.match(packets[0], /최종[\s\S]*보충 요청!/);
+  packets.length = 0;
+  surface.flush();
+  assert.equal(packets.length, 1);
+  assert.match(packets[0], /최종[\s\S]*보충 요청!/);
+});
+
+test('transcript width changes keep Korean, graphemes, and the selected reading position', async t => {
+  const { tty, input, output } = richTerminal(t);
+  const source = '한글  e\u0301 👩‍💻 '.repeat(120) + '마침';
+  const popup = tty.view('대화', source);
+  input.write('\x1b[5~');
+  const anchor = Number(tty.choice.rows[tty.choice.index][0]);
+  assert.ok(anchor > 0);
+  for (const width of [28, 105, 31]) {
+    output.columns = width;
+    output.emit('resize');
+    const { rows, index } = tty.choice;
+    assert.equal(rows.map(([, text]) => text).join(''), source);
+    assert.ok(rows.every(([, text]) => columnsOf(text) <= width - 3));
+    assert.ok(Number(rows[index][0]) <= anchor && (index === rows.length - 1 || Number(rows[index + 1][0]) > anchor));
+    assert.ok(rows.every(([, text]) => !/^[\u0301\u200d]|\u200d$/u.test(text)));
+  }
+  tty.key(null, { name: 'escape' });
+  await popup;
+});
+
+test('inline resize anchors only visible app content, even when the terminal clipped the footer', () => {
+  const history = ['  앞에서 시작한 긴 문장', '  보존할  원고'];
+  const dock = ['  첫 문단입니다', '▸ 입력 중', '  모델 상태'];
+  assert.deepEqual(ownedTail(['긴 문장', '  보존할', '  원고', '  첫 문단', '입니다', '▸ 입력 중', ''], dock, history), { top: 1, first: 1 });
+  assert.equal(ownedTail(['셸 기록', '다른 프로그램'], dock, history), undefined);
+});
 
 test('slash suggestions accept arrows, exact commands, Tab and ordinary arguments', async t => {
   const input = new PassThrough(), output = new PassThrough();

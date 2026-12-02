@@ -161,7 +161,7 @@ async function main() {
   if (opts['no-fast']) settings.fast = false;
   let requestedEffort = opts.effort && one(opts.effort, efforts);
   if (opts.mode) settings.mode = one(opts.mode, Object.keys(modes));
-  if (opts['compact-at']) settings.limit = limit(opts['compact-at']);
+  if (opts['compact-at']) Object.assign(settings, { limit: limit(opts['compact-at']), limitMode: 'custom' });
   if (opts['no-auto-compact']) settings.auto = false;
   if (opts['auto-edit'] && opts.permission && opts.permission !== 'auto-edit') {
     throw new Error('--auto-edit와 다른 --permission 값을 함께 지정할 수 없습니다.');
@@ -735,7 +735,7 @@ async function main() {
             } finally { controller = null; agent.serviceTier = undefined; } break;
           case '/auto':
             if (arg === 'on' || arg === 'off') store.remember(state, url, { auto: arg === 'on' });
-            else if (arg) store.remember(state, url, { limit: arg === 'default' ? DEFAULT_COMPACT_LIMIT : limit(arg), auto: true });
+            else if (arg) store.remember(state, url, { limit: arg === 'default' ? DEFAULT_COMPACT_LIMIT : limit(arg), limitMode: arg === 'default' ? 'default' : 'custom', auto: true });
             print(`자동 압축 ${state.settings.auto ? 'on' : 'off'} · ${state.settings.limit} 토큰`); break;
           case '/auto-edit':
           case '/permissions': {
