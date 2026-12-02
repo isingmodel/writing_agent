@@ -356,7 +356,7 @@ async function main() {
         terminal.active && runningPlan !== Boolean(state.planMode)
           ? state.planMode ? '다음 요청부터 계획' : '다음 요청부터 편집' : state.planMode ? '계획 모드' : '', agent.permission === 'auto-edit' ? '자동 편집' : agent.permission === 'read-only' ? '읽기 전용' : '',
         state.name || (root.length > 34 ? '…' + root.slice(-33) : root)].filter(Boolean).join('  ·  ') : '';
-      terminal.keyHelp = () => terminal.view('키보드 안내', '  /  명령 선택\n  @  파일 검색\n  ↑↓  최근 요청\n  Ctrl+R  입력 기록 검색\n  Ctrl+G  편집기   ·   Ctrl+O  답변 복사\n  Shift+Tab  계획 모드 전환\n  Alt+, / Alt+.  추론 강도\n  Ctrl+J / Alt+Enter  줄바꿈\n  생성 중 Enter  지시 추가   ·   Tab  다음 요청 예약\n  Esc  생성 중단   ·   Esc Esc  이전 요청 편집');
+      terminal.keyHelp = () => terminal.view('키보드 안내', '  /  명령 선택\n  @  파일 검색\n  ↑↓  최근 요청\n  Ctrl+R  입력 기록 검색\n  Ctrl+G  편집기   ·   Ctrl+O  답변 복사\n  Shift+Tab  계획 모드 전환\n  Alt+, / Alt+.  추론 강도\n  Shift+Enter / Alt+Enter / Ctrl+J  줄바꿈\n  생성 중 Enter  지시 추가   ·   Tab  다음 요청 예약\n  Esc  생성 중단   ·   Esc Esc  이전 요청 편집');
       terminal.cycleEffort = async move => {
         const catalog = await refreshCatalog();
         const model = catalog.get(displayedModel());

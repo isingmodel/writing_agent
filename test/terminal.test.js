@@ -226,6 +226,83 @@ test('bracketed paste keeps multiline text in the composer until Enter', async t
   assert.equal(await answer, '첫 단락\n/quit\n마지막 문장');
 });
 
+test('Shift+Enter inserts at the caret and plain Enter sends the whole draft', async t => {
+  const { tty, input } = richTerminal(t);
+  const answer = tty.line('writer › ', false, true);
+  input.write('/mo');
+  assert.ok(tty.suggestions);
+  input.write('\x1b[13;2u다음줄');
+  assert.equal(tty.suggestions, null);
+  input.write('\x1b[D'); // Move before the final character.
+  input.write('\x1b[27;2;');
+  input.write('13~');
+  assert.equal(tty.rl.line, '/mo\n다음\n줄');
+  assert.equal(tty.rl.cursor, '/mo\n다음\n'.length);
+  input.write('\r');
+  assert.equal(await answer, '/mo\n다음\n줄');
+
+  const steered = [];
+  tty.active = line => steered.push(line);
+  input.write('하나\x1b[13;2:1u\x1b[13;2:3u둘');
+  assert.deepEqual(steered, []);
+  input.write('\r');
+  assert.deepEqual(steered, ['하나\n둘']);
+});
+
+test('extended keyboard mode restores on editor handoff and keeps modal and editing shortcuts', async t => {
+  const { tty, input, packets } = richTerminal(t);
+  const modeChanges = () => packets.filter(packet => ['\x1b[>1u', '\x1b[<u'].includes(packet));
+  const menu = tty.choose('선택', [['항목', '']]);
+  input.write('\x1b[13;2u');
+  assert.ok(tty.choice);
+  input.write('\x1b[27u'); // Escape in disambiguation mode.
+  assert.equal(await menu, null);
+  tty.replaceDraft('원고');
+  input.write('\x1b[97;5u'); // Ctrl+A moves to the start of the draft.
+  assert.equal(tty.rl.cursor, 0);
+  await tty.suspend(() => assert.deepEqual(modeChanges(), ['\x1b[>1u', '\x1b[<u']));
+  tty.rl.close();
+  assert.deepEqual(modeChanges(), ['\x1b[>1u', '\x1b[<u', '\x1b[>1u', '\x1b[<u']);
+});
+
+test('modified chords do not confirm approvals or leave partial key reports in a draft', async t => {
+  const { tty, input } = richTerminal(t);
+  const approval = tty.choose('승인', [['no', ''], ['yes', '']], 'yes', { blocking: true, hotkeys: { y: 'yes' } });
+  for (const report of ['\x1b[121;9u', '\x1b[13;5u', '\x1b[13;3u', '\x1b[13;2u']) {
+    input.write(report);
+    assert.ok(tty.choice);
+  }
+  input.write('y');
+  assert.equal(await approval, 'yes');
+  input.write('원고\x1b[97:65;5u'); // An unrequested alternate-key report.
+  assert.equal(tty.rl.line, '원고');
+});
+
+test('Num Lock preserves navigation and keypad Enter edits and submits the draft', async t => {
+  const { tty, input } = richTerminal(t);
+  const answer = tty.line('writer › ', false, true);
+  input.write('가나다\x1b[1;129D'); // Left with Num Lock on.
+  assert.equal(tty.rl.cursor, 2);
+  input.write('\x1b[57417u\x1b[57414;130u'); // Keypad Left, then Shift+keypad Enter.
+  assert.equal(tty.rl.line, '가\n나다');
+  input.write('\x1b[3;129~\x1b[57414u'); // Delete, then keypad Enter.
+  assert.equal(await answer, '가\n다');
+});
+
+test('Ctrl+Z releases keyboard mode and fg restores the input TTY', { skip: process.platform === 'win32' }, t => {
+  const { tty, input, packets } = richTerminal(t);
+  const rawMode = t.mock.fn();
+  input.setRawMode = rawMode;
+  const stop = t.mock.method(process, 'kill', () => true);
+  input.write('\x1b[122;5u');
+  assert.ok(packets.includes('\x1b[<u'));
+  assert.deepEqual(stop.mock.calls[0].arguments, [process.pid, 'SIGTSTP']);
+  packets.length = 0;
+  process.emit('SIGCONT');
+  assert.ok(packets.includes('\x1b[>1u'));
+  assert.deepEqual(rawMode.mock.calls.map(call => call.arguments[0]), [false, true]);
+});
+
 test('resumed exec overrides stay out of stored checkpoints, including on failure', async t => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'writer-oneshot-')));
   const store = new Store(root, root);

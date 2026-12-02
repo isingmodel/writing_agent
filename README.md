@@ -66,7 +66,7 @@ writer exec -C ~/manuscripts -o review.md 'essay.md의 논지에 대한 검토 �
 | 대화 정리 | `/rename`으로 제목 지정, `/archive`로 보관, `/recap`으로 편집 결정과 남은 일 정리 |
 | 결과 꺼내기 | `/copy`로 답변이나 코드 블록 복사, `/export 대화.md`로 작업 폴더에 새 Markdown 대화록 생성 |
 
-**입력과 화면:** `@`로 파일을 검색하고 Ctrl+R로 이전 요청을 찾습니다. Alt+Enter는 줄바꿈, Ctrl+G는 외부 편집기(`VISUAL` 또는 `EDITOR`)로 입력 편집입니다. 생성 중에는 Enter로 보충 지시를 보내거나 Tab으로 다음 요청을 예약하고, Ctrl+C로 생성을 중단할 수 있습니다. 긴 대화는 `/transcript`에서 다시 읽으세요. 이번 실행만 전체 화면으로 열려면 `writer --fullscreen`, 다음 실행의 기본 화면을 바꾸려면 `/tui`를 사용합니다.
+**입력과 화면:** `@`로 파일을 검색하고 Ctrl+R로 이전 요청을 찾습니다. Shift+Enter로 줄을 바꾸고 Enter로 메시지를 전송합니다. 두 키를 구분하지 않는 터미널에서는 Alt+Enter 또는 Ctrl+J로 줄을 바꿀 수 있습니다. Ctrl+G는 외부 편집기(`VISUAL` 또는 `EDITOR`)로 입력 편집입니다. 생성 중에는 Enter로 보충 지시를 보내거나 Tab으로 다음 요청을 예약하고, Ctrl+C로 생성을 중단할 수 있습니다. 긴 대화는 `/transcript`에서 다시 읽으세요. 이번 실행만 전체 화면으로 열려면 `writer --fullscreen`, 다음 실행의 기본 화면을 바꾸려면 `/tui`를 사용합니다.
 
 ## 모델과 프록시
 
