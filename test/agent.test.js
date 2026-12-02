@@ -616,3 +616,121 @@ test('a provider advertising fast may report fast or priority without a downgrad
   }
   assert.deepEqual(requests.map(r=>r.service_tier), ['fast','fast','fast']);
 });
+
+test('tool budget counts individual attempts across rounds and allows a final answer after call 400', async t => {
+  const { agent, state } = await fixture(t, {auto:false});
+  const executed = [];
+  agent.workspace.run = async (_name, args) => {
+    executed.push(args.path);
+    if (args.path === 'fail-first') throw new Error('missing');
+    return { text:'ok' };
+  };
+  const requests = backend(t, (body, n) => {
+    if (!body.tools.length) {
+      assert.equal(body.tool_choice, 'none');
+      const results = body.input.filter(i => i.type === 'function_call_output');
+      assert.equal(results.length, 402);
+      assert.deepEqual(results.slice(-2).map(i=>i.call_id), ['401','402']);
+      for (const skipped of results.slice(-2)) assert.match(JSON.parse(skipped.output).error, /400/);
+      return [msg('확인한 범위만 정리했습니다.')];
+    }
+    // Cross the old 32-round barrier, then cross the new per-call limit in a batch.
+    if (n <= 33) return [call('read_file', {path:n===1?'fail-first':String(n)}, String(n))];
+    return Array.from({length:369}, (_, i) => call('read_file', {path:String(i+34)}, String(i+34)));
+  });
+  assert.equal(await agent.turn(state, '확인', signal, () => {}), '확인한 범위만 정리했습니다.');
+  assert.equal(executed.length, 400);
+  assert.equal(executed.at(-1), '400');
+  assert.equal(state.turns[0].toolCalls, 400);
+  assert.equal(state.turns[0].status, 'done');
+  assert.equal(requests.length, 35);
+  t.mock.restoreAll();
+  backend(t, (_body,n) => n===1 ? [call('read_file',{path:'new-turn'},'next')] : [msg('완료')]);
+  await agent.turn(state, '다음 요청', signal, () => {});
+  assert.equal(state.turns[1].toolCalls, 1);
+  assert.equal(executed.at(-1), 'new-turn');
+});
+
+test('after exactly 400 calls a provider ignoring final-only cannot run a 401st tool', async t => {
+  const { agent, state } = await fixture(t, {auto:false});
+  let count=0;
+  agent.workspace.run=async()=>{count++;return {};};
+  const requests=backend(t, (_body,n)=> n===1 ? Array.from({length:400},(_,i)=>call('list_files',{path:'.'},String(i)))
+    : [call('edit_file',{path:'blocked'},'over')]);
+  await assert.rejects(agent.turn(state,'목록',signal,()=>{}), /400/);
+  assert.equal(count,400);
+  assert.equal(requests.length,2);
+  assert.equal(state.turns[0].status,'interrupted');
+  assert.match(state.turns[0].items.at(-1).output,/400/);
+});
+
+test('provider-managed searches reduce the remaining budget for local and subsequent hosted calls', async t => {
+  const { agent, state } = await fixture(t, {auto:false});
+  agent.search = true;
+  let localCalls = 0;
+  agent.workspace.run = async () => { localCalls++; return {}; };
+  const requests = backend(t, (body, n) => {
+    if (n === 1) {
+      assert.equal(body.max_tool_calls, 400);
+      return [...Array.from({length:398}, (_, i) => ({type:'web_search_call', status:'completed', id:'s'+i})),
+        call('read_file', {path:'one'}, 'first')];
+    }
+    if (n === 2) {
+      assert.equal(body.max_tool_calls, 1);
+      return [{type:'web_search_call', status:'completed', id:'last'}, call('write_file',{path:'two'},'blocked')];
+    }
+    assert.equal(body.tool_choice, 'none');
+    return [msg('완료')];
+  });
+  await agent.turn(state, '검색', signal, () => {});
+  assert.equal(localCalls, 1);
+  assert.equal(state.turns[0].toolCalls, 400);
+  assert.equal(requests.length, 3);
+});
+
+test('a proxy refusing the hosted cap is never retried with unlimited web search', async t => {
+  const { agent, state } = await fixture(t, {auto:false});
+  agent.search = true;
+  const requests = backend(t, (body, n) => {
+    if (n === 1) return Response.json({detail:'Unsupported parameter: max_tool_calls'},{status:400});
+    assert.equal(body.max_tool_calls, undefined);
+    assert.ok(!body.tools.some(tool => tool.type === 'web_search'));
+    assert.ok(body.tools.some(tool => tool.name === 'read_file'));
+    return [msg('로컬 자료로 마무리')];
+  });
+  await agent.turn(state, '확인', signal, () => {});
+  assert.equal(requests.length, 2);
+  assert.equal(state.turns[0].toolCalls, 0);
+});
+
+test('a display failure after a successful write preserves the actual saved outcome', async t => {
+  const { agent, state, root, store } = await fixture(t);
+  agent.permission = 'auto-edit';
+  agent.notice = (_text, event) => { if (event?.phase === 'done') throw new Error('display interrupted'); };
+  backend(t, () => [call('write_file', {path:'verified.md', text:'원고'}, 'write')]);
+  await assert.rejects(agent.turn(state, '저장', signal, () => {}), /display interrupted/);
+  assert.equal(await readFile(join(root,'verified.md'),'utf8'), '원고');
+  const archived = store.snapshot(state.id).turns[0];
+  assert.equal(archived.status,'interrupted');
+  assert.deepEqual(JSON.parse(archived.items.at(-1).output), { saved:'verified.md' });
+});
+
+test('refused approval uses one attempt and steering before dispatch uses none', async t => {
+  const { agent, state } = await fixture(t);
+  agent.permission = 'ask';
+  agent.confirm = async () => false;
+  const inputs = [];
+  backend(t, (_body, n) => {
+    if (n === 1) {
+      inputs.push('취소하고 다시 판단');
+      return [call('write_file', {path:'skipped',text:'초안'}, 'skip')];
+    }
+    if (n === 2) return [call('write_file', {path:'denied',text:'초안'}, 'deny')];
+    return [msg('요청을 마쳤습니다.')];
+  });
+  await agent.turn(state,'안내문 작성',signal,()=>{},()=>inputs.splice(0));
+  assert.equal(state.turns[0].toolCalls,1);
+  const results = state.turns[0].items.filter(item => item.type === 'function_call_output');
+  assert.match(results[0].output,/Skipped/);
+  assert.match(results[1].output,/승인/);
+});

@@ -6,12 +6,13 @@ import { commandSpelling, fileInput } from '../lib/file-input.js';
 import { commandHelp, resolveCommand } from '../lib/commands.js';
 import { canRequestFast, capabilityLabel, checkFast, fastInfo, formatCheck, requestTier, tierLabel } from '../lib/fast-mode.js';
 import { isFastTier } from '../lib/model-catalog.js';
+import { ToolActivity } from '../lib/tool-activity.js';
 import { taskSummary } from '../lib/task-summary.js';
 import { Terminal } from '../lib/terminal.js';
 import { randomUUID } from 'node:crypto';
 import { DEFAULT_URL, endpoint, models, oauth, inputCounter } from '../lib/api.js';
 import { Store, fresh, DEFAULT_COMPACT_LIMIT } from '../lib/store.js';
-import { Agent, efforts, instructions, modes } from '../lib/agent.js';
+import { Agent, efforts, instructions, modes, MAX_TOOL_CALLS } from '../lib/agent.js';
 import { Workspace, transcript } from '../lib/tools.js';
 import { copy, editDraft, exportChat, turnOutput, workspaceFiles } from '../lib/session-view.js';
 import { goalStatus } from '../lib/goals.js';
@@ -227,9 +228,10 @@ async function main() {
       const next = agent.context(state);
       const last = lastTier();
       const tier = last?.tier ?? null;
+      const lastToolCalls = state.turns.at(-1)?.toolCalls;
       if (!terminal.surface) return print(JSON.stringify({ session: state.id, ...settings, file: state.attachedFile,
-        turns: state.turns.length, next_context: next, service_tier: { requested: requestedTier ?? null, effective: tier, source: model?.fastSource, fast_supported: model?.fastSource === 'unreported' ? null : model?.fast },
-        plan: Boolean(state.planMode), goal: state.goal, last_usage: state.usage, permission: agent.permission, search: agent.search }, null, 2));
+        turns: state.turns.length, tool_calls: { last_turn: lastToolCalls ?? null, limit: MAX_TOOL_CALLS }, next_context: next, service_tier: { requested: requestedTier ?? null, effective: tier, source: model?.fastSource, fast_supported: model?.fastSource === 'unreported' ? null : model?.fast },
+        plan: Boolean(state.planMode), goal: state.goal, last_usage: state.usage, permission: agent.permission, search: agent.search, hosted_search_limit_rejected: agent.hostedLimitRefusals.has(settings.model) }, null, 2));
       const policy = permissionRows.find(([id]) => id === agent.permission)?.[2];
       const tokenCount = next.count.toLocaleString();
       const labels = [
@@ -239,6 +241,7 @@ async function main() {
         '서비스 등급       ' + (isFastTier(requestedTier) ? 'Fast 요청' : !model && settings.fast ? 'Fast 설정 · 카탈로그 미조회' : model?.fastSource === 'catalog' && !model.fast ? 'Standard · Fast 미지원' : 'Standard'),
         '직전 작업 등급    ' + (last ? tierLabel(tier) : '확인 기록 없음'),
         '문맥              약 ' + tokenCount + ' 입력 토큰 · ' + (settings.auto ? settings.limit.toLocaleString() + '에서 자동 압축' : '자동 압축 끔'),
+        '도구 호출         ' + (lastToolCalls === undefined ? '턴당 최대 ' + MAX_TOOL_CALLS : '직전 턴 ' + lastToolCalls + ' / ' + MAX_TOOL_CALLS) + '회',
         '세션              ' + state.id,
         ...(state.attachedFile ? ['선택한 파일       ' + state.attachedFile] : []),
       ];
@@ -292,15 +295,36 @@ async function main() {
     const emit = event => { if (opts.jsonl) print(JSON.stringify(event)); };
     let commentaryOpen = false;
     const endCommentary = () => { if (commentaryOpen) process.stderr.write('\n'); commentaryOpen = false; };
-    const notice = text => {
+    const surface = terminal?.surface;
+    const activity = new ToolActivity({
+      showDiff: Boolean(surface),
+      preview: rows => { if (surface) { surface.toolRows = rows; surface.render(); } },
+      working: label => surface?.working(label),
+      commit: rows => {
+        if (surface) surface.toolBlock(rows);
+        else err(rows.map(row => row.text).join('\n'));
+      },
+    });
+    let lastWaitNotice = 0;
+    const notice = (text, event) => {
       endCommentary();
-      const ui = terminal?.surface;
-      if (!ui) err(text);
-      else if (text.startsWith('모델 응답 대기')) ui.working('작성 중');
-      else if (text.startsWith('문맥 압축 중')) ui.working(text.split(' · ').slice(0, 2).join(' · '));
-      else if (text.endsWith(' · 시작')) ui.working(text.slice(0, -5));
-      else ui.write(text.replace(/ · [0-9]+ms$/, ''), text.includes('실패') ? 'warning' : 'dim');
-      emit({ type: 'progress', text });
+      if (event) {
+        activity.event(event);
+      } else if (text.startsWith('모델 응답 대기')) {
+        if (surface) surface.working('작성 중');
+        else if (Date.now() - lastWaitNotice >= 10000 || text.includes(' · 경과 ')) {
+          err(text);
+          lastWaitNotice = Date.now();
+        }
+      } else if (surface && text.startsWith('문맥 압축 중')) {
+        surface.working(text.split(' · ').slice(0, 2).join(' · '));
+      } else {
+        activity.flush();
+        err(text);
+      }
+      // Preserve the detailed progress stream for scripts, including each tool lifecycle.
+      const tool = event && { id: event.id, name: event.name, phase: event.phase, target: event.target };
+      emit({ type: 'progress', text, tool });
     };
     const agent = new Agent({ url, store, countInput: inputCounter(url), streaming: interactive && !opts.json && !opts.jsonl, workspace: new Workspace(root), guidance,
       extensions, commands: Boolean(opts.commands), search: Boolean(opts.search), permission, allowMcp: Boolean(opts['allow-mcp']), confirm, notice });
@@ -365,6 +389,7 @@ async function main() {
     }
     const turn = async (prompt, { fromComposer = false, open = false, plan = state.planMode, readOnly = false } = {}) => {
       const turnIndex = state.turns.length;
+      lastWaitNotice = 0;
       let started;
       const permissionBefore = agent.permission;
       controller = new AbortController();
@@ -398,6 +423,7 @@ async function main() {
         started = Date.now();
         emit({ type: 'turn.started', session: state.id });
         const output = await agent.turn(state, prompt, controller.signal, (delta, phase) => {
+          if (delta) activity.flush();
           if (ui && !opts.json) {
             ui.working(phase === 'commentary' ? '확인 중' : '');
             ui.delta(delta, phase === 'commentary' ? 'commentary' : 'answer');
@@ -423,6 +449,7 @@ async function main() {
         throw error;
       } finally {
         endCommentary();
+        activity.flush();
         controller = null;
         agent.permission = permissionBefore;
         if (terminal) terminal.active = null;
@@ -432,14 +459,15 @@ async function main() {
         const finished = state.turns[turnIndex];
         if (finished) {
           const summary = taskSummary(finished);
-          if (terminal?.surface && started) {
-            const [headline, ...actions] = summary.split('\n');
-            const detail = actions.length ? '\n' + actions.join('\n') : headline.replace(/^작업 (?:완료|중단)/, '');
-            terminal.surface.write('─ ' + (finished.status !== 'done' ? '중단' : headline.startsWith('작업 종료') ? '종료 · 실패한 항목 있음' : '완료') + ' · ' +
-              Math.max(1, Math.round((Date.now() - started) / 1000)) + '초' + detail, 'dim');
-          }
-          else err(summary);
-          emit({ type: 'turn.summary', status: finished.status, text: summary });
+          const [headline, ...details] = summary.split('\n');
+          // A process interruption can leave a call without a trustworthy completion event.
+          const unconfirmed = details.filter(line => line.trimStart().startsWith('결과 미확인 · '));
+          if (surface && started) {
+            const elapsed = Math.max(1, Math.round((Date.now() - started) / 1000));
+            surface.write('─ ' + headline + ' · ' + elapsed + '초', 'dim');
+          } else err(headline);
+          if (unconfirmed.length) err(unconfirmed.join('\n'));
+          emit({ type: 'turn.summary', status: finished.status, tool_calls: finished.toolCalls ?? 0, text: summary });
         }
       }
     };
@@ -720,7 +748,13 @@ async function main() {
             }
             break;
           }
-          case '/search': if (arg) agent.search = one(arg, ['on', 'off']) === 'on'; print(agent.search ? 'on' : 'off'); break;
+          case '/search':
+            if (arg) {
+              agent.search = one(arg, ['on', 'off']) === 'on';
+              if (agent.search) agent.hostedLimitRefusals.delete(s.model);
+            }
+            print(agent.search && agent.hostedLimitRefusals.has(s.model) ? 'on · 서버 웹 검색 한도 미지원' : agent.search ? 'on' : 'off');
+            break;
           case '/mcp': print([...extensions.tools.values()].map(t => t.server + '/' + t.name).join('\n') || '연결된 MCP 도구가 없습니다.'); break;
           case '/transcript': await viewChat(); break;
           case '/history': print(state.turns.map((t, i) => `${i + 1}. [${t.status}] ${t.prompt.replace(/\s+/g, ' ').slice(0, 80)}`).join('\n')); break;

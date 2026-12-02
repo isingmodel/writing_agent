@@ -81,8 +81,17 @@ test('chat accepts a pasted absolute path offline, resumes it and reads it on th
     const run = await promisify(execFile)(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(backend),
       cli, 'exec', '--json', ...args], { cwd: root, env });
     assert.equal(JSON.parse(run.stdout).text, '원고 첫 문장');
-    assert.ok(run.stderr.includes('작업 완료\n  파일 읽기 · ' + path));
+    assert.ok(run.stderr.includes('• 탐색\n  └ 읽기 · ' + path));
+    assert.match(run.stderr, /작업 완료/);
   }
+  const stream = await promisify(execFile)(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(backend),
+    cli, 'exec', '--jsonl', path + ' 첫 문장을 읽어줘'], { cwd: root, env });
+  const events = stream.stdout.trim().split('\n').map(line => JSON.parse(line));
+  const tools = events.filter(event => event.tool).map(event => event.tool);
+  assert.deepEqual(tools, ['start', 'done'].map(phase => ({ id: 'r', name: 'read_file', phase, target: path })));
+  assert.equal(events.at(-1).tool_calls, 1);
+  assert.doesNotMatch(stream.stderr, /파일 읽기 · .* · (시작|완료)/);
+
 });
 
 test('file-like input never falls through to unknown-command handling, including a missing spaced path', async t => {
