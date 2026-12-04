@@ -17,6 +17,64 @@ function fixtureToken(exp) {
   }), 'fixture-signature'].join('.');
 }
 
+test('Codex Fast stays selected across tool calls and reports an ambiguous completion separately from a refusal', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'writer-codex-fast-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const token = fixtureToken(Math.floor(Date.now() / 1000) + 86400);
+  await writeFile(join(dir, 'config.toml'), 'cli_auth_credentials_store = "file"\n');
+  await writeFile(join(dir, 'auth.json'), JSON.stringify({ auth_mode: 'chatgpt', last_refresh: new Date(),
+    tokens: { id_token: token, access_token: token, refresh_token: 'fixture', account_id: 'fixture-account' },
+  }), { mode: 0o600 });
+  await writeFile(join(dir, 'draft.txt'), 'fixture draft');
+  const upstream = `
+    import assert from 'node:assert/strict';
+    let requests = 0;
+    globalThis.fetch = async (url, init) => {
+      const hint = new Headers(init.headers).get('x-codex-routing-hint');
+      if (new URL(url).pathname.endsWith('/models')) {
+        assert.equal(hint, null);
+        return Response.json({ models: [{ slug: 'editor', service_tiers: [{id: 'priority', name: 'Fast'}] }] });
+      }
+      assert.equal(new URL(url).pathname, '/backend-api/codex/responses');
+      const body = JSON.parse(init.body);
+      const refuse = process.env.TEST_FAST_CASE === 'refusal';
+      const standard = refuse && requests > 0;
+      assert.equal(body.service_tier, standard ? 'default' : 'priority');
+      assert.equal(hint, standard ? 'model=editor' : 'model=editor;tier=priority');
+      requests++;
+      if (refuse && requests === 1) {
+        return Response.json({error:{code:'unsupported_service_tier'}}, {status:403});
+      }
+      const complete = output => Response.json({status:'completed', service_tier:'default', output});
+      if (!body.tools) return complete([]);
+      if (!standard && requests === 1) return complete([{type:'function_call', call_id:'read', name:'read_file',
+        arguments:JSON.stringify({path:'draft.txt'})}]);
+      if (!standard) assert.match(body.input.find(i => i.type === 'function_call_output').output, /fixture draft/);
+      return complete([{type:'message',role:'assistant',content:[{type:'output_text',text:'done'}]}]);
+    };
+  `;
+  const cli = fileURLToPath(new URL('../bin/writer.js', import.meta.url));
+  const run = (scenario, ...args) => {
+    const env = { ...process.env, CODEX_HOME: dir, WRITER_HOME: join(dir, 'writer'), TEST_FAST_CASE: scenario };
+    for (const key of ['WRITER_BASE_URL', 'OPENAI_API_KEY', 'CODEX_ACCESS_TOKEN', 'CODEX_API_KEY']) delete env[key];
+    return promisify(execFile)(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(upstream), cli, ...args],
+      { cwd: dir, env, timeout: 10000 });
+  };
+  const tiers = { requested:'priority', reported:'default', effective:null };
+  const read = await run('read', 'exec', '--fast', '--json', 'Read the draft.');
+  assert.equal(JSON.parse(read.stdout).text, 'done');
+  assert.deepEqual(JSON.parse(read.stdout).service_tier, tiers);
+  const fallback = await run('refusal', 'exec', '--fast', '--jsonl', 'Edit the sentence.');
+  const completed = fallback.stdout.trim().split('\n').map(line => JSON.parse(line)).find(event => event.type === 'turn.completed');
+  assert.deepEqual(completed.service_tier, { ...tiers, sent:'default', effective:'default' });
+  await assert.rejects(run('probe', 'fast', 'check', '-m', 'editor', '--json'), error => {
+    assert.equal(error.code, 2);
+    const report = JSON.parse(error.stdout);
+    assert.deepEqual([report.requested, report.reported, report.effective, report.result], ['priority','default',null,'unconfirmed']);
+    return true;
+  });
+});
+
 test('the default writer lets Codex authenticate, refresh and select the account', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'writer-codex-'));
   t.after(() => rm(dir, { recursive: true, force: true }));

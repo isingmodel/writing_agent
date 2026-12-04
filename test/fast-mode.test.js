@@ -6,11 +6,19 @@ import { fileURLToPath } from 'node:url';
 import { mkdtemp, rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { checkFast, fastInfo, requestTier } from '../lib/fast-mode.js';
+import { checkFast, fastInfo, requestTier, serviceTiers, tierLabel } from '../lib/fast-mode.js';
+import { CODEX_PROVIDER } from '../lib/codex.js';
 import { modelMetadata } from '../lib/model-catalog.js';
 
 const url = 'http://127.0.0.1:10531/v1';
 const signal = new AbortController().signal;
+
+test('status interprets saved Codex tiers, including sessions predating the last sent tier', () => {
+  const old = serviceTiers(CODEX_PROVIDER, 'priority', 'default');
+  assert.equal(tierLabel(old), 'Fast 요청 · 적용 미확인 (서버 보고값 default)');
+  assert.match(tierLabel(serviceTiers(CODEX_PROVIDER, 'priority', null, 'default')), /Fast 거절 · Standard 재요청/);
+  assert.equal(tierLabel(serviceTiers(url, 'priority', 'default')), 'Standard (default)');
+});
 
 test('Fast capability keeps live negatives, legacy labels, snapshots and unknown metadata distinct', () => {
   const known = { id: 'gpt-6.2-sol', owned_by: 'codex-oauth' };
@@ -40,6 +48,7 @@ test('explicit Fast check measures only the final reported tier with one synthet
   const wire = [], responses = ['priority', 'fast', 'default', null, 'flex'];
   t.mock.method(globalThis, 'fetch', async (target, init) => {
     assert.equal(target, url + '/responses');
+    assert.equal(new Headers(init.headers).has('x-codex-routing-hint'), false);
     const body = JSON.parse(init.body);
     wire.push(body);
     const data = [{ type: 'response.created', response: { service_tier: 'priority' } },

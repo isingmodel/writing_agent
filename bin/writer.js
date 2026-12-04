@@ -4,7 +4,7 @@ import { realpath, writeFile, readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { commandSpelling, fileInput } from '../lib/file-input.js';
 import { commandHelp, resolveCommand } from '../lib/commands.js';
-import { canRequestFast, capabilityLabel, checkFast, fastInfo, formatCheck, requestTier, tierLabel } from '../lib/fast-mode.js';
+import { canRequestFast, capabilityLabel, checkFast, fastInfo, formatCheck, requestTier, serviceTiers, tierLabel } from '../lib/fast-mode.js';
 import { isFastTier } from '../lib/model-catalog.js';
 import { ToolActivity } from '../lib/tool-activity.js';
 import { taskSummary } from '../lib/task-summary.js';
@@ -27,7 +27,7 @@ const usage = `writer [chat|exec|resume|fork|sessions|models|login|proxy|fast] [
   writer fork [ID|last]                  독립 사본으로 이어쓰기
   writer models | sessions               모델 또는 현재 폴더의 세션 목록
   writer fast list [--json]               모델별 Fast 지원 정보 조회
-  writer fast check [-m ID] [--json]      짧은 실제 요청 1건으로 Fast 등급 확인
+  writer fast check [-m ID] [--json]      짧은 Fast 요청 1건으로 서버 응답 확인
   writer login [status]                 Codex로 ChatGPT 로그인 또는 인증 상태 확인
   writer proxy [start|stop|status]       선택한 로컬 프록시 관리
 
@@ -234,7 +234,8 @@ async function main() {
     let runningPlan;
     const lastTier = () => {
       const last = state.lastServiceTier;
-      return last?.provider === url && last.model === displayedModel() ? last : null;
+      if (last?.provider !== url || last.model !== displayedModel()) return null;
+      return serviceTiers(url, last.requested, last.tier, last.sent);
     };
     const status = () => {
       const settings = state.settings;
@@ -242,10 +243,9 @@ async function main() {
       const requestedTier = requestTier(model, settings.fast, explicitStandard);
       const next = agent.context(state);
       const last = lastTier();
-      const tier = last?.tier ?? null;
       const lastToolCalls = state.turns.at(-1)?.toolCalls;
       if (!terminal.surface) return print(JSON.stringify({ session: state.id, ...settings, file: state.attachedFile,
-        turns: state.turns.length, tool_calls: { last_turn: lastToolCalls ?? null, limit: MAX_TOOL_CALLS }, next_context: next, service_tier: { requested: requestedTier ?? null, effective: tier, source: model?.fastSource, fast_supported: model?.fastSource === 'unreported' ? null : model?.fast },
+        turns: state.turns.length, tool_calls: { last_turn: lastToolCalls ?? null, limit: MAX_TOOL_CALLS }, next_context: next, service_tier: { ...(last ?? serviceTiers(url)), requested: requestedTier ?? null, source: model?.fastSource, fast_supported: model?.fastSource === 'unreported' ? null : model?.fast },
         plan: Boolean(state.planMode), goal: state.goal, last_usage: state.usage, permission: agent.permission, search: agent.search, hosted_search_limit_rejected: agent.hostedLimitRefusals.has(settings.model) }, null, 2));
       const policy = permissionRows.find(([id]) => id === agent.permission)?.[2];
       const tokenCount = next.count.toLocaleString();
@@ -254,7 +254,7 @@ async function main() {
         '작업 폴더         ' + root,
         '권한              ' + policy + (state.planMode ? ' · 계획 모드' : ''),
         '서비스 등급       ' + (isFastTier(requestedTier) ? 'Fast 요청' : !model && settings.fast ? 'Fast 설정 · 카탈로그 미조회' : model?.fastSource === 'catalog' && !model.fast ? 'Standard · Fast 미지원' : 'Standard'),
-        '직전 작업 등급    ' + (last ? tierLabel(tier) : '확인 기록 없음'),
+        '직전 작업 등급    ' + (last ? tierLabel(last) : '확인 기록 없음'),
         '문맥              약 ' + tokenCount + ' 입력 토큰 · ' + (settings.auto ? settings.limit.toLocaleString() + '에서 자동 압축' : '자동 압축 끔'),
         '도구 호출         ' + (lastToolCalls === undefined ? '턴당 최대 ' + MAX_TOOL_CALLS : '직전 턴 ' + lastToolCalls + ' / ' + MAX_TOOL_CALLS) + '회',
         '세션              ' + state.id,
@@ -365,12 +365,17 @@ async function main() {
     if (terminal) {
       terminal.commandAllowed = id => id !== '/fast' || canRequestFast(available?.get(displayedModel()));
       terminal.cancel = () => interrupt(false);
-      terminal.footer = () => displayStatus ? [available?.get(displayedModel())?.name ?? displayedModel() ?? '자동 모델',
-        state.settings.effort, state.settings.fast && canRequestFast(available?.get(displayedModel()))
-          ? (!terminal.active && isFastTier(lastTier()?.requested) && lastTier()?.tier ? tierLabel(lastTier().tier) : 'Fast 요청') : '',
-        terminal.active && runningPlan !== Boolean(state.planMode)
-          ? state.planMode ? '다음 요청부터 계획' : '다음 요청부터 편집' : state.planMode ? '계획 모드' : '', agent.permission === 'auto-edit' ? '자동 편집' : agent.permission === 'read-only' ? '읽기 전용' : '',
-        state.name || (root.length > 34 ? '…' + root.slice(-33) : root)].filter(Boolean).join('  ·  ') : '';
+      terminal.footer = () => {
+        if (!displayStatus) return '';
+        const model = available?.get(displayedModel());
+        const last = terminal.active ? null : lastTier();
+        const fast = isFastTier(last?.requested) && (last.effective || last.sent) ? tierLabel(last) : 'Fast 요청';
+        return [model?.name ?? displayedModel() ?? '자동 모델',
+          state.settings.effort, state.settings.fast && canRequestFast(model) ? fast : '',
+          terminal.active && runningPlan !== Boolean(state.planMode)
+            ? state.planMode ? '다음 요청부터 계획' : '다음 요청부터 편집' : state.planMode ? '계획 모드' : '', agent.permission === 'auto-edit' ? '자동 편집' : agent.permission === 'read-only' ? '읽기 전용' : '',
+          state.name || (root.length > 34 ? '…' + root.slice(-33) : root)].filter(Boolean).join('  ·  ');
+      };
       terminal.keyHelp = () => terminal.view('키보드 안내', '  /  명령 선택\n  @  파일 검색\n  ↑↓  최근 요청\n  Ctrl+R  입력 기록 검색\n  Ctrl+G  편집기   ·   Ctrl+O  답변 복사\n  Shift+Tab  계획 모드 전환\n  Alt+, / Alt+.  추론 강도\n  Shift+Enter / Alt+Enter / Ctrl+J  줄바꿈\n  생성 중 Enter  지시 추가   ·   Tab  다음 요청 예약\n  Esc  생성 중단   ·   Esc Esc  이전 요청 편집');
       terminal.cycleEffort = async move => {
         const catalog = await refreshCatalog();
@@ -452,7 +457,7 @@ async function main() {
             if (interactive && !opts.json && !opts.jsonl && !ui) process.stdout.write(stripVTControlCharacters(delta));
           }
         }, () => steering.splice(0));
-        const tiers = { requested: lastTier()?.requested ?? null, effective: lastTier()?.tier ?? null };
+        const tiers = lastTier() ?? serviceTiers(url);
         if (ui) { ui.flush(); ui.working(''); }
         if (opts['output-last-message']) await writeFile(resolve(root, opts['output-last-message']), output + '\n');
         if (opts.jsonl) emit({ type: 'turn.completed', session: state.id, model: state.settings.model, text: output, usage: state.usage, service_tier: tiers });
@@ -667,8 +672,8 @@ async function main() {
               const last = lastTier();
               print([displayedModel() || '미선택 모델', 'Fast 요청 설정 · ' + (s.fast ? 'on' : 'off'),
                 '지원 근거 · ' + capabilityLabel(model),
-                '직전 작업 적용 등급 · ' + (last ? tierLabel(last.tier) : '확인 기록 없음'),
-                '/fast check로 현재 연결에서 실제 적용 여부를 확인할 수 있습니다.'].join('\n'));
+                '직전 작업 등급 · ' + (last ? tierLabel(last) : '확인 기록 없음'),
+                '/fast check로 짧은 Fast 요청에 대한 서버 응답을 확인할 수 있습니다.'].join('\n'));
               break;
             }
             controller = new AbortController();

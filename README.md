@@ -88,9 +88,9 @@ writer exec -C ~/manuscripts -o review.md 'essay.md의 논지에 대한 검토 �
 
 ### Fast 모드
 
-`writer fast list`로 모델별 지원 정보를 확인하고 `/fast on` 또는 `writer exec --fast '요청'`으로 Fast를 **요청**합니다. 요청과 실제 처리는 다를 수 있습니다. 직전 작업에 적용된 등급은 `/fast status` 또는 `exec --json`의 `service_tier.effective`에서 확인하세요. `default`는 Standard, `null`은 등급 미보고입니다.
+`writer fast list`로 모델별 지원 정보를 확인하고 `/fast on` 또는 `writer exec --fast '요청'`으로 Fast를 켭니다. 기본 Codex 연결에서는 도구 실행과 문맥 압축 뒤에도 Fast 요청을 유지합니다. 서버가 출력을 보내기 전에 Fast를 명시적으로 거절하면 그 턴은 Standard로 재시도합니다.
 
-현재 연결을 따로 진단하려면 `writer fast check --json`을 사용하세요. Fast 요청이 가능한 모델에는 원고 없이 짧은 요청 한 건을 보내며 `result`가 `applied`일 때만 적용이 확인됩니다. [진단 결과 해석](docs/fast-mode.md)
+직전 작업은 `/fast status`로 확인하고, 현재 연결은 `writer fast check --json`으로 따로 검사할 수 있습니다. Codex는 Fast 요청에도 `default`를 보고할 수 있습니다. 이때 진단 결과는 `unconfirmed`이며, JSON의 `reported`는 `"default"`, `effective`는 `null`입니다. [진단 결과 해석](docs/fast-mode.md)
 
 ## 세션 저장과 문맥 압축
 
