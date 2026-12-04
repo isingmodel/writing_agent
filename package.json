@@ -1,10 +1,9 @@
 {
   "name": "writing-agent-cli",
   "version": "0.1.0",
-  "private": true,
   "type": "module",
   "bin": {
-    "writer": "./bin/writer.js"
+    "writer": "bin/writer.js"
   },
   "scripts": {
     "start": "node bin/writer.js",
@@ -15,6 +14,8 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
+    "@openai-oauth/core": "2.0.0",
+    "@openai/codex": "0.173.0",
     "@xmldom/xmldom": "^0.9.12",
     "diff": "^8.0.4",
     "gpt-tokenizer": "^4.1.2",
@@ -23,5 +24,12 @@
   },
   "devDependencies": {
     "@xterm/headless": "6.0.0"
-  }
+  },
+  "description": "An interactive command-line writing and editing agent with Codex authentication.",
+  "files": [
+    "bin/",
+    "lib/",
+    "prompts/",
+    "docs/*.md"
+  ]
 }

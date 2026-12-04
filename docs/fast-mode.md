@@ -31,4 +31,4 @@ writer exec --fast -m gpt-6.2-sol --json '이 문장을 다듬어 줘. 오늘 �
 
 이 연결에서는 **Fast 요청 전달은 확인했고, 실제 Fast 처리는 확인되지 않았다.** 상류 응답에는 Standard가 적용된 이유가 없었다. 다른 계정·모델 또는 이후 시점의 결과는 `writer fast check`로 다시 확인할 수 있다.
 
-공식 Codex는 ChatGPT 로그인에서 모델별 Fast를 제공한다. 공개 OpenAI API의 Fast 예제는 API 키와 API 과금 경로를 사용한다. Writer의 기본 경로는 로컬 OAuth 프록시이며, 이 경로에는 Codex에서 확인한 `priority` 표기를 쓴다. 다른 로컬 프록시가 모델 카탈로그에서 `fast`를 서비스 ID로만 명시하면 그 ID를 사용한다. [Codex의 모델별 Fast 지원](https://learn.chatgpt.com/docs/agent-configuration/speed#fast-mode) · [OpenAI API의 Fast 모드](https://developers.openai.com/api/docs/guides/fast-mode) · [검증한 프록시 배포판](https://www.npmjs.com/package/openai-oauth/v/2.0.0)
+공식 Codex는 ChatGPT 로그인에서 모델별 Fast를 제공한다. 공개 OpenAI API의 Fast 예제는 API 키와 API 과금 경로를 사용한다. Writer는 기본적으로 Codex 인증으로 직접 연결하고 모델 카탈로그에 표시된 서비스 ID를 사용한다. 다른 로컬 프록시가 모델 카탈로그에서 `fast`를 서비스 ID로만 명시하면 그 ID를 사용한다. [Codex의 모델별 Fast 지원](https://learn.chatgpt.com/docs/agent-configuration/speed#fast-mode) · [OpenAI API의 Fast 모드](https://developers.openai.com/api/docs/guides/fast-mode) · [검증한 프록시 배포판](https://www.npmjs.com/package/openai-oauth/v/2.0.0)

@@ -567,6 +567,18 @@ test('steering skips outstanding writes and sends matched tool results to the ne
   await assert.rejects(readFile(join(root,'draft.md')), {code:'ENOENT'});
   assert.match(requests[1].input.find(item => item.call_id === 'stale' && item.type === 'function_call_output').output, /Skipped/);
   assert.equal(requests[1].input.at(-1).content, '저장하지 말고 대화에만 써 주세요.');
+  const steering = '저장하지 말고 대화에만 써 주세요.';
+  const page = await agent.workspace.run('read_turn', { turn: 1 }, { state });
+  assert.ok(page.text.includes('[보충 지시]\n' + steering + '\n대화 전용 초안'));
+  const search = await agent.workspace.run('read_turn', { turn: 1, query: steering }, { state });
+  assert.equal(search.matches[0].offset, page.text.indexOf(steering));
+});
+
+test('commentary alone cannot complete a turn', async t => {
+  const { agent, state, store } = await fixture(t);
+  backend(t, () => [{ ...msg('검토 중'), phase: 'commentary' }]);
+  await assert.rejects(agent.turn(state, '검토해 주세요', signal, () => {}), /최종 답변/);
+  assert.equal(store.snapshot(state.id).turns[0].status, 'interrupted');
 });
 
 test('Fast requests use priority and fall back only on a service-tier refusal', async t => {

@@ -11,6 +11,7 @@ import { taskSummary } from '../lib/task-summary.js';
 import { Terminal } from '../lib/terminal.js';
 import { randomUUID } from 'node:crypto';
 import { DEFAULT_URL, endpoint, models, oauth, inputCounter } from '../lib/api.js';
+import { CODEX_PROVIDER, codexLogin } from '../lib/codex.js';
 import { Store, fresh, DEFAULT_COMPACT_LIMIT } from '../lib/store.js';
 import { Agent, efforts, instructions, modes, MAX_TOOL_CALLS } from '../lib/agent.js';
 import { Workspace, transcript } from '../lib/tools.js';
@@ -27,10 +28,11 @@ const usage = `writer [chat|exec|resume|fork|sessions|models|login|proxy|fast] [
   writer models | sessions               모델 또는 현재 폴더의 세션 목록
   writer fast list [--json]               모델별 Fast 지원 정보 조회
   writer fast check [-m ID] [--json]      짧은 실제 요청 1건으로 Fast 등급 확인
-  writer login | proxy [start|stop|status]  openai-oauth 로그인 및 프록시 관리
+  writer login [status]                 Codex로 ChatGPT 로그인 또는 인증 상태 확인
+  writer proxy [start|stop|status]       선택한 로컬 프록시 관리
 
   -C, --cwd DIR         원고 작업 폴더
-  -m, --model ID        프록시에서 발견한 텍스트 모델
+  -m, --model ID        사용 가능한 텍스트 모델
   --fast                모델이 지원하면 Fast 등급 요청
   --no-fast             이번 실행은 Standard 등급 요청
   --effort LEVEL        none|minimal|low|medium|high|xhigh|max|ultra (모델별 지원)
@@ -51,8 +53,8 @@ const usage = `writer [chat|exec|resume|fork|sessions|models|login|proxy|fast] [
   --no-alt-screen       스크롤백이 있는 터미널에서 실행
   --fullscreen          별도 전체 화면에서 실행
   -V, --version         Writer 버전
-  --no-start            프록시 자동 시작 끄기
-  --base-url URL        로컬 프록시 주소 (기본 http://127.0.0.1:10531/v1)
+  --no-start            기존 로컬 프록시에 연결 (자동 시작 끄기)
+  --base-url URL        Codex 직접 연결 대신 사용할 로컬 프록시 주소
   -h, --help            도움말`;
 const permissionRows = [['ask', '편집을 저장하기 전에 승인 요청', '편집 전 확인'], ['auto-edit', '작업 폴더의 파일 편집을 자동 허용', '자동 편집'], ['read-only', '원고를 읽고 제안만 작성', '읽기 전용']];
 const permissions = permissionRows.map(([id]) => id);
@@ -95,7 +97,12 @@ async function main() {
   const entry = positionals[0];
   if (entry === 'e') positionals[0] = 'exec';
   const cmd = known.includes(positionals[0]) ? positionals.shift() : 'chat';
-  if (cmd === 'login') return oauth(['login']);
+  if (cmd === 'login') {
+    if (positionals.length > 1 || (positionals.length && positionals[0] !== 'status')) {
+      throw new Error('사용법: writer login [status]');
+    }
+    return codexLogin(positionals[0] === 'status');
+  }
   if (cmd === 'proxy') {
     const action = one(positionals[0] ?? 'start', ['start', 'status', 'stop']);
     return oauth(action === 'start' ? ['--detach', '--host', '127.0.0.1'] : [action]);
@@ -106,7 +113,8 @@ async function main() {
     try { print(sessionRows(store)); } finally { store.close(); }
     return;
   }
-  const url = endpoint(opts['base-url'] ?? process.env.WRITER_BASE_URL ?? DEFAULT_URL);
+  const proxy = opts['base-url'] ?? process.env.WRITER_BASE_URL;
+  const url = proxy !== undefined || opts['no-start'] ? endpoint(proxy ?? DEFAULT_URL) : CODEX_PROVIDER;
   const discover = signal => models(url, !opts['no-start'], signal);
   if (cmd === 'models') return print([...((await discover()).keys())].join('\n'));
   if (cmd === 'fast') {
@@ -128,7 +136,7 @@ async function main() {
       finally { store.close(); }
     }
     const model = catalog.get(id);
-    if (!model) throw new Error('프록시 모델 목록에 없습니다: ' + id);
+    if (!model) throw new Error('모델 목록에 없습니다: ' + id);
     const report = await checkFast(url, model, signal);
     print(opts.json ? JSON.stringify(report) : formatCheck(model, report));
     if (report.result !== 'applied') process.exitCode = 2;
@@ -170,19 +178,26 @@ async function main() {
   const workspaceScope = 'workspace:' + root;
   const store = new Store(root);
   const extensions = new Extensions();
+  controller = new AbortController();
   function interrupt(closed) {
     if (!controller) return false;
     controller.abort(new Error('사용자가 중단했습니다.'));
+    if (terminal?.choice?.blocking) terminal.finishChoice(null);
     if (!closed && terminal?.waiting) terminal.deliver(null);
     return true;
   }
-  const sigint = () => { if (!interrupt(false)) terminal?.rl.close(); };
+  const sigint = () => {
+    if (!terminal) process.exitCode = 130;
+    if (!interrupt(false)) terminal?.rl.close();
+  };
   const sigterm = () => { process.exitCode = 143; interrupt(true); terminal?.rl.close(); };
   process.on('SIGINT', sigint);
   process.on('SIGTERM', sigterm);
   try {
     const guidance = await instructions(root);
-    await extensions.connect(opts['mcp-config'] && resolve(opts['mcp-config']), root);
+    await extensions.connect(opts['mcp-config'] && resolve(opts['mcp-config']), root, controller.signal);
+    controller.signal.throwIfAborted();
+    controller = null;
     const previous = store.defaultsFor(DEFAULT_URL, true);
     const preferences = url === DEFAULT_URL ? previous : store.defaultsFor(url);
     const savedEffort = model => store.preference(url, 'effort:' + model);
@@ -484,9 +499,6 @@ async function main() {
           if (goal.status === 'active' && goal.evidence === previous) break;
           if (terminal.followups.length || terminal.queue.length) break;
         }
-      } catch (error) {
-        goal.status = 'paused';
-        throw error;
       } finally {
         agent.goal = null;
         if (goal.status === 'active') goal.status = 'paused';
@@ -532,7 +544,7 @@ async function main() {
           await turn(line, { fromComposer: !multiline });
           continue;
         }
-        const arg = args.join(' ');
+        const arg = line.trim().slice(spelling.length).trimStart();
         const s = state.settings;
         switch (command) {
           case '/quit': return;
@@ -664,7 +676,7 @@ async function main() {
               const catalog = await refreshCatalog(controller.signal, action === 'check');
               const id = displayedModel();
               const model = catalog.get(id);
-              if (!model) throw new Error('프록시 모델 목록에 없습니다: ' + id);
+              if (!model) throw new Error('모델 목록에 없습니다: ' + id);
               if (action === 'check') {
                 if (canRequestFast(model)) err('원고 없이 짧은 합성 요청으로 Fast를 확인합니다…');
                 print(formatCheck(model, await checkFast(url, model, controller.signal)));

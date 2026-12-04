@@ -130,3 +130,25 @@ test('atomic replacement retains existing file permissions under a restrictive u
   finally { process.umask(previous); }
   assert.equal((await stat(join(root,path))).mode & 0o777,0o664);
 });
+
+test('nested Word fields protect generated paragraphs until the outer field ends', async () => {
+  const zip = await JSZip.loadAsync(await createDocx(''));
+  const path = 'word/document.xml';
+  const field = type => '<w:fldChar w:fldCharType="' + type + '"/>';
+  const paragraphs = [
+    field('begin') + field('separate'), field('begin'), field('end'),
+    '<w:t>generated</w:t>', field('end'), '<w:t>ordinary</w:t>',
+  ].map(content => '<w:p><w:r>' + content + '</w:r></w:p>').join('');
+  zip.file(path, (await zip.file(path).async('string')).replace(/<w:p>[\s\S]*?<\/w:p>/, paragraphs));
+  const doc = await openDocx(await zip.generateAsync({ type: 'nodebuffer' }));
+  await assert.rejects(doc.replace(doc.text.indexOf('generated'), 'generated', 'edit'), /필드/);
+  const edited = await doc.replace(doc.text.indexOf('ordinary'), 'ordinary', 'revised');
+  assert.ok((await openDocx(edited)).text.endsWith('revised'));
+});
+
+test('an invalid page request does not authorize a later edit', async t => {
+  const { root, run } = await fixture(t);
+  await writeFile(join(root, 'draft.txt'), 'original');
+  await assert.rejects(run('read_file', { path: 'draft.txt', offset: -1 }), /범위/);
+  await assert.rejects(run('edit_file', { path: 'draft.txt', before: 'original', after: 'new' }), /다시 읽/);
+});

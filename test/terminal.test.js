@@ -170,7 +170,7 @@ test('installed CLI workflow persists choices across launches and scopes auto-ed
     globalThis.fetch=async()=>Response.json({data:[{id:'first'},{id:'second'}]});`;
   const env = { ...process.env, WRITER_HOME: home };
   async function run(cwd, args, lines) {
-    const child = spawn(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(setup), cli, ...args],
+    const child = spawn(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(setup), cli, '--no-start', ...args],
       { cwd, env, stdio: 'pipe' });
     let out = '', err = '', sent = false;
     child.stdout.on('data', d => { out += d; });
@@ -318,7 +318,7 @@ test('resumed exec overrides stay out of stored checkpoints, including on failur
   }`;
   async function exec(id, args, fail = '') {
     const child = spawn(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(setup),
-      cli, 'exec', '--resume', id, ...args, '작업'], { cwd:root, env:{...process.env, WRITER_HOME:root, FAIL:fail} });
+      cli, 'exec', '--no-start', '--resume', id, ...args, '작업'], { cwd:root, env:{...process.env, WRITER_HOME:root, FAIL:fail} });
     let stdout = '';
     child.stdout.on('data', d => { stdout += d; }); child.stderr.resume();
     assert.equal((await once(child, 'close'))[0], fail ? 1 : 0);
@@ -492,7 +492,7 @@ test('CLI refreshes the model picker and validates effort against the active cat
   const env = { ...process.env, WRITER_HOME: home };
   async function run(args, lines) {
     const script = (lines ? 'process.stdin.isTTY=true;process.stdout.isTTY=true;' : '') + fake;
-    const child = spawn(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(script), cli, ...args],
+    const child = spawn(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(script), cli, '--no-start', ...args],
       { cwd: home, env });
     let stdout = '', stderr = '', sent = false;
     child.stdout.on('data', data => { stdout += data; });
@@ -513,4 +513,43 @@ test('CLI refreshes the model picker and validates effort against the active cat
   assert.equal(invalid.code, 1);
   assert.match(invalid.stderr, /선택 가능: low/);
   assert.equal(invalid.stdout, '');
+});
+
+test('queued paste lines survive dispatch and a later goal error preserves recorded completion', async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'writer-typeahead-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const cli = fileURLToPath(new URL('../bin/writer.js', import.meta.url));
+  const setup = `process.stdin.isTTY = process.stdout.isTTY = true;
+    globalThis.fetch = async (url, init) => {
+      if (url.endsWith('/models')) return Response.json({ data: [{ id: 'editor' }] });
+      const { tools, input } = JSON.parse(init.body);
+      if (input.some(item => item.call_id === 'progress')) return new Response('offline', { status: 503 });
+      if (!tools.some(tool => tool.name === 'update_goal_progress')) {
+        return Response.json({ output: [{ type: 'message', role: 'assistant', content: [{ text: 'ok' }] }] });
+      }
+      return Response.json({ output: [{ type: 'function_call', name: 'update_goal_progress', call_id: 'progress',
+        arguments: JSON.stringify({ status: 'complete', evidence: 'checked' }) }] });
+    };`;
+  const child = spawn(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(setup), cli, '--no-start'],
+    { cwd: root, env: { ...process.env, WRITER_HOME: root } });
+  let logs = '', sent = false;
+  child.stdout.resume();
+  child.stderr.on('data', part => {
+    logs += part;
+    if (!sent && logs.includes('writer › ')) {
+      sent = true;
+      child.stdin.write('/paste\rfirst\rsecond\r/end\r/goal check manuscript\r/quit\r');
+    }
+  });
+  const timeout = setTimeout(() => child.kill('SIGKILL'), 8000);
+  try { assert.equal((await once(child, 'close'))[0], 0, logs); }
+  finally { clearTimeout(timeout); }
+  const store = new Store(root, root);
+  try {
+    const state = store.snapshot('last');
+    assert.equal(state.turns[0].prompt, 'first\nsecond');
+    assert.equal(state.turns.at(-1).status, 'interrupted');
+    assert.equal(state.goal.status, 'complete');
+    assert.equal(state.goal.evidence, 'checked');
+  } finally { store.close(); }
 });
