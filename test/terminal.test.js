@@ -249,6 +249,53 @@ test('Shift+Enter inserts at the caret and plain Enter sends the whole draft', a
   assert.deepEqual(steered, ['하나\n둘']);
 });
 
+test('vertical arrows edit wrapped Korean drafts without losing text or the preferred column', async t => {
+  const { tty, input, output } = richTerminal(t);
+  output.columns = 11; // Eight cells per draft row after the prompt and right margin.
+  const answer = tty.line('writer › ', false, true);
+  const first = '가나다라마바사아자차카타';
+  input.write('\x1b[200~' + first + '\n끝\x1b[201~x\x1b[DY');
+  const end = tty.rl.cursor;
+  input.write('\x1b[A');
+  assert.equal(tty.rl.cursor, 9);
+  input.write('\x1b[A');
+  assert.equal(tty.rl.cursor, 5);
+  input.write('\x1b[B\x1b[B');
+  assert.equal(tty.rl.cursor, end);
+  output.columns = 80;
+  output.emit('resize');
+  input.write('\x1b[A');
+  assert.equal(tty.rl.cursor, 1);
+  input.write('\x1b[B\r');
+  assert.equal(await answer, first + '\n끝Yx');
+});
+
+test('plain editor crosses empty and grapheme-filled lines and still searches single-line history', async t => {
+  const input = new PassThrough(), output = new PassThrough();
+  input.isTTY = output.isTTY = true;
+  output.columns = 12;
+  output.resume();
+  const tty = new Terminal(() => false, input, output, { rich: false });
+  t.after(() => tty.rl.close());
+  for (const item of ['earlier entry', 'other']) {
+    const submitted = tty.line('> ', false, true);
+    input.write(item + '\r');
+    assert.equal(await submitted, item);
+  }
+  const answer = tty.line('> ', false, true);
+  input.write('ear\x1b[A');
+  assert.equal(tty.rl.line, 'earlier entry');
+  const first = '길다'.repeat(20) + '👩‍💻e\u0301';
+  const draft = first + '\n\n' + '가'.repeat(40) + 'x';
+  tty.replaceDraft(draft);
+  input.write('\x1b[A\x1b[A');
+  assert.equal(tty.rl.cursor, first.indexOf('👩‍💻'));
+  input.write('\x1b[B\x1b[B');
+  assert.equal(tty.rl.cursor, tty.rl.line.length);
+  input.write('\r');
+  assert.equal(await answer, draft);
+});
+
 test('extended keyboard mode restores on editor handoff and keeps modal and editing shortcuts', async t => {
   const { tty, input, packets } = richTerminal(t);
   const modeChanges = () => packets.filter(packet => ['\x1b[>1u', '\x1b[<u'].includes(packet));
