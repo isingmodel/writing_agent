@@ -2,13 +2,16 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
+import { findCodex } from '../lib/codex.js';
+
+const cli = fileURLToPath(new URL('../bin/writer.js', import.meta.url));
 
 function fixtureToken(exp) {
   const encode = object => Buffer.from(JSON.stringify(object)).toString('base64url');
@@ -17,25 +20,84 @@ function fixtureToken(exp) {
   }), 'fixture-signature'].join('.');
 }
 
-test('Codex Fast stays selected across tool calls and reports an ambiguous completion separately from a refusal', async t => {
-  const dir = await mkdtemp(join(tmpdir(), 'writer-codex-fast-'));
+async function codexFixture(t) {
+  const dir = await mkdtemp(join(tmpdir(), 'writer-codex-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
+  const bin = join(dir, 'test bin');
+  await mkdir(bin);
+  const env = { ...process.env, PATH: bin, CODEX_HOME: dir, WRITER_HOME: join(dir, 'writer') };
+  for (const key of ['WRITER_BASE_URL', 'OPENAI_API_KEY', 'CODEX_ACCESS_TOKEN', 'CODEX_API_KEY']) delete env[key];
+  const run = (...args) => promisify(execFile)(process.execPath, [cli, ...args], { cwd: dir, env, timeout: 10000 });
+  return { dir, bin, env, run };
+}
+
+async function installFixture({ bin, env }) {
   const token = fixtureToken(Math.floor(Date.now() / 1000) + 86400);
-  await writeFile(join(dir, 'config.toml'), 'cli_auth_credentials_store = "file"\n');
-  await writeFile(join(dir, 'auth.json'), JSON.stringify({ auth_mode: 'chatgpt', last_refresh: new Date(),
-    tokens: { id_token: token, access_token: token, refresh_token: 'fixture', account_id: 'fixture-account' },
-  }), { mode: 0o600 });
+  const program = `#!/usr/bin/env node
+    const { appendFileSync } = require('node:fs');
+    const args = process.argv.slice(2).join(' ');
+    appendFileSync('calls', args + '\\n');
+    if (args === '--version') console.log(process.env.TEST_VERSION);
+    else if (args === 'login') console.log('fixture login');
+    else if (args === 'app-server --stdio') {
+      require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+        const { id, method } = JSON.parse(line);
+        const result = method === 'getAuthStatus' ? { authMethod: 'chatgpt', authToken: ${JSON.stringify(token)} } : {};
+        console.log(JSON.stringify({ id, result }));
+      });
+    } else process.exitCode = 1;
+  `;
+  if (process.platform === 'win32') {
+    await writeFile(join(bin, 'codex.cjs'), program);
+    await writeFile(join(bin, 'codex.cmd'), `@"${process.execPath}" "%~dp0codex.cjs" %*\r\n`);
+  } else {
+    await writeFile(join(bin, 'codex'), program, { mode: 0o755 });
+    env.PATH += delimiter + dirname(process.execPath);
+  }
+  env.TEST_VERSION = 'codex-cli 0.999.1';
+}
+
+test('Codex setup errors are distinct from login errors and do not affect offline or proxy commands', async t => {
+  const fixture = await codexFixture(t);
+  const { dir, env, run } = fixture;
+  for (const args of [['models'], ['login'], ['login', 'status']]) {
+    await assert.rejects(run(...args), e => e.code === 1 && e.stderr.includes('npm install --global @openai/codex'));
+  }
+  assert.match((await run('sessions')).stdout, /세션/);
+  const proxy = createServer((req, res) => res.end(JSON.stringify({ data: [{ id: 'proxy-only' }] })));
+  proxy.listen(0, '127.0.0.1');
+  await once(proxy, 'listening');
+  t.after(() => proxy.close());
+  assert.equal((await run('models', '--base-url', 'http://127.0.0.1:' + proxy.address().port)).stdout.trim(), 'proxy-only');
+
+  await installFixture(fixture);
+  env.TEST_VERSION = 'codex-cli 0.99.9';
+  await assert.rejects(run('models'), e => e.code === 1 && e.stderr.includes('0.173.0'));
+  env.TEST_VERSION = 'unrecognized-output';
+  await assert.rejects(run('login'), e => e.code === 1 && e.stderr.includes('codex --version') && !e.stderr.includes(env.TEST_VERSION));
+  env.TEST_VERSION = 'codex-cli 0.173.0';
+  assert.equal((await run('login')).stdout.trim(), 'fixture login');
+  assert.equal(await readFile(join(dir, 'calls'), 'utf8'), '--version\n--version\n--version\nlogin\n');
+});
+
+test('the catalog and OAuth transport use the same installed CLI version across Fast tool calls and fallback', async t => {
+  const fixture = await codexFixture(t);
+  await installFixture(fixture);
+  const { dir, env } = fixture;
   await writeFile(join(dir, 'draft.txt'), 'fixture draft');
   const upstream = `
     import assert from 'node:assert/strict';
     let requests = 0;
+    const versions = [];
     globalThis.fetch = async (url, init) => {
       const hint = new Headers(init.headers).get('x-codex-routing-hint');
       if (new URL(url).pathname.endsWith('/models')) {
+        versions.push(new URL(url).searchParams.get('client_version'));
         assert.equal(hint, null);
         return Response.json({ models: [{ slug: 'editor', service_tiers: [{id: 'priority', name: 'Fast'}] }] });
       }
       assert.equal(new URL(url).pathname, '/backend-api/codex/responses');
+      assert.deepEqual(versions, ['0.999.1', '0.999.1']);
       const body = JSON.parse(init.body);
       const refuse = process.env.TEST_FAST_CASE === 'refusal';
       const standard = refuse && requests > 0;
@@ -53,15 +115,15 @@ test('Codex Fast stays selected across tool calls and reports an ambiguous compl
       return complete([{type:'message',role:'assistant',content:[{type:'output_text',text:'done'}]}]);
     };
   `;
-  const cli = fileURLToPath(new URL('../bin/writer.js', import.meta.url));
   const run = (scenario, ...args) => {
-    const env = { ...process.env, CODEX_HOME: dir, WRITER_HOME: join(dir, 'writer'), TEST_FAST_CASE: scenario };
-    for (const key of ['WRITER_BASE_URL', 'OPENAI_API_KEY', 'CODEX_ACCESS_TOKEN', 'CODEX_API_KEY']) delete env[key];
     return promisify(execFile)(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(upstream), cli, ...args],
-      { cwd: dir, env, timeout: 10000 });
+      { cwd: dir, env: { ...env, TEST_FAST_CASE: scenario }, timeout: 10000 });
   };
   const tiers = { requested:'priority', reported:'default', effective:null };
   const read = await run('read', 'exec', '--fast', '--json', 'Read the draft.');
+  const calls = (await readFile(join(dir, 'calls'), 'utf8')).trim().split('\n');
+  assert.equal(calls.filter(call => call === '--version').length, 1);
+  assert.ok(calls.includes('app-server --stdio'));
   assert.equal(JSON.parse(read.stdout).text, 'done');
   assert.deepEqual(JSON.parse(read.stdout).service_tier, tiers);
   const fallback = await run('refusal', 'exec', '--fast', '--jsonl', 'Edit the sentence.');
@@ -76,9 +138,9 @@ test('Codex Fast stays selected across tool calls and reports an ambiguous compl
 });
 
 test('the default writer lets Codex authenticate, refresh and select the account', async t => {
+  if (!findCodex()) return t.skip('Native integration requires Codex CLI on PATH');
   const dir = await mkdtemp(join(tmpdir(), 'writer-codex-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
-  const cli = fileURLToPath(new URL('../bin/writer.js', import.meta.url));
   const fresh = fixtureToken(Math.floor(Date.now() / 1000) + 86400);
   let refreshes = 0, refreshMode = 'ok';
   const refresh = createServer(async (req, res) => {

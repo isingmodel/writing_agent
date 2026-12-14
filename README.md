@@ -4,16 +4,22 @@
 
 ## 빠른 시작
 
-**준비물:** Node.js 22.13.0 이상과 npm
+**준비물** — Node.js 22.13.0 이상과 npm. 기본 연결에는 `PATH`에서 실행할 수 있는 Codex CLI 0.173.0 이상도 필요합니다. 로컬 프록시만 사용하거나 저장된 세션을 확인할 때는 Codex CLI가 없어도 됩니다.
 
-저장소 루트에서 한 번 설치하면 어느 원고 폴더에서든 `writer`를 실행할 수 있습니다.
+`codex --version`으로 설치 여부와 버전을 확인하세요. Codex CLI가 없다면 다음 명령으로 설치할 수 있습니다.
+
+```sh
+npm install --global @openai/codex
+```
+
+저장소 루트에서 Writer를 한 번 설치하면 어느 원고 폴더에서든 `writer`를 실행할 수 있습니다.
 
 ```sh
 npm install --global --install-links .
 writer login status
 ```
 
-이미 Codex에 ChatGPT로 로그인했다면 바로 시작하세요. 처음 사용하거나 로그인이 필요하면 `writer login`을 실행해 브라우저에서 로그인합니다. Writer에 포함된 공식 Codex CLI가 설정된 인증 저장소에서 세션을 읽고 갱신합니다. Codex에서 사용하는 OS 키체인 또는 파일 저장소와 `CODEX_HOME` 설정이 그대로 적용됩니다.
+이미 Codex에 ChatGPT로 로그인했다면 바로 시작하세요. 로그인이 필요하면 `writer login`을 실행해 브라우저에서 로그인합니다. Writer는 `PATH`에서 찾은 Codex CLI로 로그인하고 세션을 갱신합니다. Codex에서 사용하는 OS 키체인 또는 파일 저장소와 `CODEX_HOME` 설정이 그대로 적용됩니다.
 
 ```sh
 writer -C ~/manuscripts
@@ -77,6 +83,8 @@ writer exec -C ~/manuscripts -o review.md 'essay.md의 논지에 대한 검토 �
 ## 모델과 연결 설정
 
 `writer models`는 현재 연결에서 사용 가능한 텍스트 모델 목록을 보여 줍니다. 대화에서는 `/model`로 모델과 추론 강도를 차례로 선택합니다. 시작할 때는 `-m ID`와 `--effort LEVEL`을 쓰세요. 허용되는 강도는 모델마다 다르며 Writer가 모델 목록을 기준으로 검사합니다.
+
+기본 연결에서 Writer는 처음 Codex를 사용할 때 `codex --version`을 한 번 실행하고, 해당 버전으로 모델 목록을 조회합니다. 새 모델이 보이지 않으면 Codex CLI를 업데이트하고 Writer를 다시 실행한 뒤 `writer models`로 확인하세요. Writer를 다시 설치할 필요는 없습니다.
 
 | 연결 설정 | 동작 |
 | --- | --- |

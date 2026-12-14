@@ -15,8 +15,8 @@
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
     "@openai-oauth/core": "2.0.0",
-    "@openai/codex": "0.173.0",
     "@xmldom/xmldom": "^0.9.12",
+    "cross-spawn": "^7.1.2",
     "diff": "^8.0.4",
     "gpt-tokenizer": "^4.1.2",
     "jszip": "^3.10.2",
